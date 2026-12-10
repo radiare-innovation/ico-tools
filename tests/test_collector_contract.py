@@ -316,6 +316,19 @@ class CrossCollectorCliContractTest(unittest.TestCase):
                 self.assertEqual(rc, 130, f"{script.name}: expected exit 130 on KeyboardInterrupt, got {rc}")
                 self.assertNotIn("Traceback", out + err)
 
+    def test_all_collectors_display_required_permissions_during_acl_review(self) -> None:
+        for script in COLLECTOR_SCRIPTS:
+            with self.subTest(collector=script.name):
+                rt, base_argv, _read_manifest = _CHANNEL_PARTNER_FIXTURES[script.name]("contract-acl-req")
+                argv_with_acl = [a for a in base_argv if a != "--skip-acl-review"] + ["--allow-channel-partner"]
+                rc, out, err = _invoke_main(script, argv_with_acl, rt)
+                self.assertEqual(rc, 0, f"{script.name} failed with ACL review enabled: {err}")
+                self.assertIn(
+                    "Required permissions (least-privilege baseline",
+                    out,
+                    f"{script.name} must print required permissions alongside existing roles/policies",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

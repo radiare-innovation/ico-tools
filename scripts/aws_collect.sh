@@ -1063,10 +1063,29 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
 
     # ── Step 1: Identity, CloudShell, Topology & ACL Discovery ─────────────────
 
-    def review_acl(self, env_ctx: Mapping[str, Any]) -> None:
+    def review_acl(self, env_ctx: Mapping[str, Any], effective_mode: str) -> None:
         if self.opts["skip_acl_review"] or self.opts["dry_run"]:
             return
-        self.log("\nLeast-privilege check: verify the active AWS principal holds only required read/staging policies before writes begin.")
+        self.log("\nLeast-privilege check: compare the active AWS principal's policies against the baseline required for this run.")
+        self.log(f"Required permissions (least-privilege baseline — {effective_mode} mode):")
+        self.log(
+            "  - Discovery & CUR  : sts:GetCallerIdentity, organizations:DescribeOrganization, "
+            "billing:ListBillingViews, billingconductor:ListBillingGroups, "
+            "bcm-data-exports:ListExports/GetExport/ListExecutions, cur:DescribeReportDefinitions"
+        )
+        self.log("  - Source CUR S3    : s3:ListBucket, s3:GetObject, s3:GetBucketLocation on the CUR source bucket (plus kms:Decrypt if SSE-KMS)")
+        if effective_mode == "storage":
+            self.log(
+                "  - Staging BYO S3   : s3:PutObject, s3:GetObject, s3:DeleteObject, s3:ListBucket, "
+                "s3:GetBucketLocation, s3:GetEncryptionConfiguration, s3:GetBucketPolicy, "
+                "s3:GetBucketVersioning, s3:GetBucketPublicAccessBlock on the staging bucket (plus kms:Decrypt/GenerateDataKey if SSE-KMS)"
+            )
+        self.log(
+            "  - Optional (Step 4): savingsplans:DescribeSavingsPlans, ec2:DescribeRegions/DescribeReservedInstances, "
+            "rds:DescribeReservedDBInstances, invoicing:ListInvoiceSummaries (ce:Get* only if opted in; iam:ListAttached*Policies for this check)"
+        )
+        self.log("  - Note             : Inline policies and permission boundaries are not listed by list-attached-*-policies below.")
+        self.log("")
         principal_type = env_ctx["principal_type"]
         arn = env_ctx["arn"]
         if principal_type == "iam_user":
@@ -1078,6 +1097,8 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             if uok:
                 pols = [p.get("PolicyName") for p in udata.get("AttachedPolicies", [])]
                 self.log(f"  Attached IAM policies: {', '.join(pols) if pols else '(none)'}")
+            else:
+                self.log("  [WARN] Could not list attached IAM user policies — continuing.")
         elif principal_type == "assumed_role":
             rname = arn.split(":assumed-role/")[-1].split("/")[0]
             rok, rdata, _ = self.run_aws(
@@ -1087,6 +1108,10 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             if rok:
                 pols = [p.get("PolicyName") for p in rdata.get("AttachedPolicies", [])]
                 self.log(f"  Attached Role policies: {', '.join(pols) if pols else '(none)'}")
+            else:
+                self.log("  [WARN] Could not list attached IAM role policies — continuing.")
+        elif principal_type == "root":
+            self.log("  [WARN] Active principal is the AWS account root user (full permissions; a least-privilege IAM role is recommended).")
         if self.rt.is_tty() and not self.opts["non_interactive"]:
             if not self.prompt_confirm("Proceed with this AWS identity?", default_no=False):
                 self.log("Aborted by user at identity review.")
@@ -2476,7 +2501,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
 
         # Post-pre-flight Disclaimer + ACL least-privilege review (before any writes)
         self.show_disclaimer_and_confirm()
-        self.review_acl(env_ctx)
+        self.review_acl(env_ctx, effective_mode)
 
         dest_run_prefix = _join_s3_key(dest_ctx["prefix"], run_id) if (effective_mode == "storage" and dest_ctx) else ""
         local_out_dir: Optional[str] = None

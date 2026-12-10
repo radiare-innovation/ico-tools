@@ -109,11 +109,45 @@ class GcpUnifiedStepFlowTest(unittest.TestCase):
 
         # Disclaimer + ACL review must occur after [2/5] and before [3/5]
         disc_pos = out.find("Intellibold Tecnologia")
+        req_pos = out.find("Required permissions (least-privilege baseline")
         acl_pos = out.find("IAM roles for ")
         self.assertGreater(disc_pos, positions[1])
         self.assertLess(disc_pos, positions[2])
-        self.assertGreater(acl_pos, disc_pos)
+        self.assertGreater(req_pos, disc_pos, "Required permissions must be shown during ACL review")
+        self.assertLess(req_pos, acl_pos, "Required permissions must appear before existing IAM roles for comparison")
         self.assertLess(acl_pos, positions[2])
+        acl_block = out[req_pos : positions[2]]
+        self.assertIn("roles/bigquery.jobUser", acl_block)
+        self.assertIn("roles/bigquery.dataViewer", acl_block)
+        self.assertIn("roles/storage.objectAdmin", acl_block)
+        self.assertIn("direct project-level user: bindings", acl_block)
+
+    def test_direct_mode_acl_review_shows_read_only_required_permissions(self) -> None:
+        world = FakeGcpWorld(tty=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc, out, err = _invoke(
+                self.mod,
+                [
+                    "--mode",
+                    "direct",
+                    "--months",
+                    "1",
+                    "--pricing-months",
+                    "none",
+                    "--out",
+                    tmpdir,
+                    "--non-interactive",
+                    "--skip-disclaimer",
+                ],
+                world.runtime,
+            )
+        self.assertEqual(rc, 0, err)
+        req_pos = out.find("Required permissions (least-privilege baseline")
+        self.assertGreaterEqual(req_pos, 0)
+        req_block = out[req_pos : out.index("IAM roles for ")]
+        self.assertIn("roles/bigquery.jobUser", req_block)
+        self.assertIn("roles/bigquery.dataViewer", req_block)
+        self.assertNotIn("roles/storage.objectAdmin", req_block)
 
 
 class GcpScopeGuidanceTest(unittest.TestCase):

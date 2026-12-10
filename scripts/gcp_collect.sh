@@ -2602,8 +2602,15 @@ def _run(
     # Disclaimer + ACL review (post-pre-flight, before any writes)
     _show_disclaimer(opts, effective_mode, rt, logger)
     if not opts["skip_acl_review"]:
-        logger.log("\nLeast-privilege check: verify the active account holds only required read/staging roles before exports begin.")
-        logger.log(f"IAM roles for {env_ctx['active_account']} on project {env_ctx['project']}:")
+        logger.log("\nLeast-privilege check: compare your current project IAM roles against the baseline required for this run.")
+        logger.log(f"Required permissions (least-privilege baseline — {effective_mode} mode):")
+        bq_ops = "pre-flight & EXPORT DATA" if effective_mode == "storage" else "pre-flight & CSV queries"
+        logger.log(f"  - BigQuery project : roles/bigquery.jobUser (run {bq_ops}) + roles/bigquery.dataViewer on billing dataset(s)")
+        if effective_mode == "storage":
+            logger.log("  - Staging BYO GCS  : roles/storage.objectAdmin (or objectUser) + bucket read (storage.buckets.get) on target GCS bucket")
+        logger.log("  - Optional         : roles/billing.viewer (Billing Account/reseller metadata) + roles/compute.viewer (Compute commitments; non-fatal if absent)")
+        logger.log("  - Note             : gcloud projects get-iam-policy below shows only direct project-level user: bindings (Billing Account, dataset/bucket-scoped, group-inherited, and service-account roles are not shown).")
+        logger.log(f"\nIAM roles for {env_ctx['active_account']} on project {env_ctx['project']}:")
         ir = rt.run_cmd(
             [
                 "gcloud",
