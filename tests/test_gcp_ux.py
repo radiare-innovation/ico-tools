@@ -120,6 +120,7 @@ class GcpUnifiedStepFlowTest(unittest.TestCase):
         self.assertIn("roles/bigquery.jobUser", acl_block)
         self.assertIn("roles/bigquery.dataViewer", acl_block)
         self.assertIn("roles/storage.objectAdmin", acl_block)
+        self.assertIn("direct project-level user: bindings", acl_block)
 
     def test_direct_mode_acl_review_shows_read_only_required_permissions(self) -> None:
         world = FakeGcpWorld(tty=False)

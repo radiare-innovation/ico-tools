@@ -2526,9 +2526,12 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
         ctx.log(f"Required permissions (least-privilege baseline — {effective_mode} mode):")
         if effective_mode == "storage":
             ctx.log("  - Billing scope    : Cost Management Contributor (or Billing Profile/Account Contributor) on target scope (temporary exports)")
-            ctx.log(f"  - Staging storage  : {STORAGE_BLOB_DATA_CONTRIBUTOR_ROLE} on target Storage Account/container (read/write staging & checkpoint)")
+            ctx.log(
+                f"  - Staging storage  : {STORAGE_BLOB_DATA_CONTRIBUTOR_ROLE} (data-plane) + Reader (ARM control-plane) "
+                "on target staging subscription/Storage Account"
+            )
         else:
-            ctx.log("  - Billing scope    : Cost Management Reader (or Billing Reader) on target scope (read-only direct queries)")
+            ctx.log("  - Billing scope    : Cost Management Reader (or Billing Profile/Account Reader in Billing RBAC) on target scope (read-only direct queries)")
         ctx.log("  - Optional (Step 4): Reservations Reader + Savings Plan Reader at tenant root (commitment supplements; non-fatal if absent)")
         ctx.log("  - Note             : MCA/EA Billing Account & Profile roles live in Billing RBAC and may not appear in the ARM table below.")
         ctx.log(f"\nRole assignments for {topo['signed_in_user']}:")

@@ -105,7 +105,9 @@ class AwsUnifiedStepFlowTest(unittest.TestCase):
         self.assertLess(acl_pos, positions[2], "ACL review must run before [3/5] extraction")
         acl_block = out[req_pos : positions[2]]
         self.assertIn("bcm-data-exports:", acl_block)
+        self.assertIn("billingconductor:ListBillingGroups", acl_block)
         self.assertIn("s3:PutObject", acl_block)
+        self.assertIn("s3:GetEncryptionConfiguration", acl_block)
 
     def test_direct_mode_acl_review_shows_read_only_required_permissions(self) -> None:
         env = _make_basic_env(("2026-03",))

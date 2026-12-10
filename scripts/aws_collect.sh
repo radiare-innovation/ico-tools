@@ -1063,24 +1063,26 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
 
     # ── Step 1: Identity, CloudShell, Topology & ACL Discovery ─────────────────
 
-    def review_acl(self, env_ctx: Mapping[str, Any], effective_mode: str = "storage") -> None:
+    def review_acl(self, env_ctx: Mapping[str, Any], effective_mode: str) -> None:
         if self.opts["skip_acl_review"] or self.opts["dry_run"]:
             return
         self.log("\nLeast-privilege check: compare the active AWS principal's policies against the baseline required for this run.")
         self.log(f"Required permissions (least-privilege baseline — {effective_mode} mode):")
         self.log(
             "  - Discovery & CUR  : sts:GetCallerIdentity, organizations:DescribeOrganization, "
-            "billing:ListBillingViews, bcm-data-exports:ListExports/GetExport/ListExecutions, cur:DescribeReportDefinitions"
+            "billing:ListBillingViews, billingconductor:ListBillingGroups, "
+            "bcm-data-exports:ListExports/GetExport/ListExecutions, cur:DescribeReportDefinitions"
         )
-        self.log("  - Source CUR S3    : s3:ListBucket, s3:GetObject, s3:GetBucketLocation on the CUR source bucket")
+        self.log("  - Source CUR S3    : s3:ListBucket, s3:GetObject, s3:GetBucketLocation on the CUR source bucket (plus kms:Decrypt if SSE-KMS)")
         if effective_mode == "storage":
             self.log(
                 "  - Staging BYO S3   : s3:PutObject, s3:GetObject, s3:DeleteObject, s3:ListBucket, "
-                "s3:GetBucketLocation/Encryption/Policy/Versioning/PublicAccessBlock on the staging bucket"
+                "s3:GetBucketLocation, s3:GetEncryptionConfiguration, s3:GetBucketPolicy, "
+                "s3:GetBucketVersioning, s3:GetBucketPublicAccessBlock on the staging bucket (plus kms:Decrypt/GenerateDataKey if SSE-KMS)"
             )
         self.log(
             "  - Optional (Step 4): savingsplans:DescribeSavingsPlans, ec2:DescribeRegions/DescribeReservedInstances, "
-            "rds:DescribeReservedDBInstances, invoicing:ListInvoiceSummaries (ce:Get* only if opted in)"
+            "rds:DescribeReservedDBInstances, invoicing:ListInvoiceSummaries (ce:Get* only if opted in; iam:ListAttached*Policies for this check)"
         )
         self.log("  - Note             : Inline policies and permission boundaries are not listed by list-attached-*-policies below.")
         self.log("")

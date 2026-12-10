@@ -79,6 +79,7 @@ class AzureUnifiedStepFlowTest(unittest.TestCase):
         self.assertLess(acl_pos, positions[2])
         self.assertIn("Cost Management Contributor", out)
         self.assertIn("Storage Blob Data Contributor", out)
+        self.assertIn("Reader (ARM control-plane)", out)
 
     def test_direct_mode_acl_review_shows_read_only_required_permissions(self) -> None:
         backend = FakeAzureBackend()
@@ -98,9 +99,11 @@ class AzureUnifiedStepFlowTest(unittest.TestCase):
                 rt,
             )
         self.assertEqual(rc, 0, err)
-        self.assertIn("Required permissions (least-privilege baseline", out)
-        self.assertIn("Cost Management Reader", out)
-        acl_block = out[out.index("Required permissions (least-privilege baseline") : out.index("[3/5] Billing & Usage Extraction")]
+        req_pos = out.find("Required permissions (least-privilege baseline")
+        self.assertGreaterEqual(req_pos, 0)
+        acl_block = out[req_pos : out.index("[3/5] Billing & Usage Extraction")]
+        self.assertIn("Cost Management Reader", acl_block)
+        self.assertNotIn("Billing Reader", acl_block)
         self.assertNotIn("Storage Blob Data Contributor", acl_block)
 
 
