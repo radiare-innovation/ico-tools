@@ -70,11 +70,38 @@ class AzureUnifiedStepFlowTest(unittest.TestCase):
 
         # Disclaimer + ACL review must occur after [2/5] and before [3/5]
         disc_pos = out.find("STORAGE MODE NOTICE:")
+        req_pos = out.find("Required permissions (least-privilege baseline")
         acl_pos = out.find("Role assignments for ")
         self.assertGreater(disc_pos, positions[1])
         self.assertLess(disc_pos, positions[2])
-        self.assertGreater(acl_pos, disc_pos)
+        self.assertGreater(req_pos, disc_pos, "Required permissions must be shown during ACL review")
+        self.assertLess(req_pos, acl_pos, "Required permissions must appear before existing role assignments for comparison")
         self.assertLess(acl_pos, positions[2])
+        self.assertIn("Cost Management Contributor", out)
+        self.assertIn("Storage Blob Data Contributor", out)
+
+    def test_direct_mode_acl_review_shows_read_only_required_permissions(self) -> None:
+        backend = FakeAzureBackend()
+        rt = backend.make_runtime(tty=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc, out, err = run_azure_main(
+                [
+                    "--mode",
+                    "direct",
+                    "--months",
+                    "1",
+                    "--out",
+                    tmpdir,
+                    "--non-interactive",
+                    "--skip-disclaimer",
+                ],
+                rt,
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Required permissions (least-privilege baseline", out)
+        self.assertIn("Cost Management Reader", out)
+        acl_block = out[out.index("Required permissions (least-privilege baseline") : out.index("[3/5] Billing & Usage Extraction")]
+        self.assertNotIn("Storage Blob Data Contributor", acl_block)
 
 
 class AzureHierarchicalScopeTest(unittest.TestCase):

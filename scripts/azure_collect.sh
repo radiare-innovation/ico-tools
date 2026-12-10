@@ -2522,8 +2522,16 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
     # Disclaimer + ACL review (post-pre-flight, before any writes)
     show_disclaimer(ctx, opts, effective_mode)
     if not opts["skip_acl_review"]:
-        ctx.log("\nLeast-privilege check: verify the signed-in account holds only read/staging permissions before writes begin.")
-        ctx.log(f"Role assignments for {topo['signed_in_user']}:")
+        ctx.log("\nLeast-privilege check: compare your current role assignments against the baseline required for this run.")
+        ctx.log(f"Required permissions (least-privilege baseline — {effective_mode} mode):")
+        if effective_mode == "storage":
+            ctx.log("  - Billing scope    : Cost Management Contributor (or Billing Profile/Account Contributor) on target scope (temporary exports)")
+            ctx.log(f"  - Staging storage  : {STORAGE_BLOB_DATA_CONTRIBUTOR_ROLE} on target Storage Account/container (read/write staging & checkpoint)")
+        else:
+            ctx.log("  - Billing scope    : Cost Management Reader (or Billing Reader) on target scope (read-only direct queries)")
+        ctx.log("  - Optional (Step 4): Reservations Reader + Savings Plan Reader at tenant root (commitment supplements; non-fatal if absent)")
+        ctx.log("  - Note             : MCA/EA Billing Account & Profile roles live in Billing RBAC and may not appear in the ARM table below.")
+        ctx.log(f"\nRole assignments for {topo['signed_in_user']}:")
         r = ctx.run_cmd(["az", "role", "assignment", "list", "--assignee", topo["signed_in_user"], "--all", "-o", "table"])
         ctx.log(r.stdout.strip() if r.returncode == 0 else "  [WARN] Could not list ARM role assignments.")
         if not opts["non_interactive"] and ctx.rt.is_tty():

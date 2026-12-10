@@ -96,11 +96,43 @@ class AwsUnifiedStepFlowTest(unittest.TestCase):
 
         # Disclaimer + ACL review MUST appear AFTER [2/5] and BEFORE [3/5]
         disc_pos = out.find("Zero buckets or IAM policies")
+        req_pos = out.find("Required permissions (least-privilege baseline")
         acl_pos = out.find("Attached ")
         self.assertGreater(disc_pos, positions[1], "Disclaimer must run after [2/5] pre-flight")
         self.assertLess(disc_pos, positions[2], "Disclaimer must run before [3/5] extraction")
-        self.assertGreater(acl_pos, disc_pos, "ACL review must run after disclaimer")
+        self.assertGreater(req_pos, disc_pos, "Required permissions must be shown during ACL review")
+        self.assertLess(req_pos, acl_pos, "Required permissions must appear before attached policies for comparison")
         self.assertLess(acl_pos, positions[2], "ACL review must run before [3/5] extraction")
+        acl_block = out[req_pos : positions[2]]
+        self.assertIn("bcm-data-exports:", acl_block)
+        self.assertIn("s3:PutObject", acl_block)
+
+    def test_direct_mode_acl_review_shows_read_only_required_permissions(self) -> None:
+        env = _make_basic_env(("2026-03",))
+        rt = FakeRuntime(cmd_handler=env.handle, now_epoch=FIXED_NOW_EPOCH, tty=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc, out, err = _invoke(
+                self.mod,
+                [
+                    "--mode",
+                    "direct",
+                    "--months",
+                    "1",
+                    "--out",
+                    tmpdir,
+                    "--non-interactive",
+                    "--skip-disclaimer",
+                    "--skip-regional-ri",
+                    "--skip-invoice-summaries",
+                ],
+                rt,
+            )
+        self.assertEqual(rc, 0, err)
+        req_pos = out.find("Required permissions (least-privilege baseline")
+        self.assertGreaterEqual(req_pos, 0)
+        acl_block = out[req_pos : out.index("[3/5] Billing & Usage Extraction")]
+        self.assertIn("s3:GetObject", acl_block)
+        self.assertNotIn("s3:PutObject", acl_block)
 
 
 class AwsExportSelectionTest(unittest.TestCase):
