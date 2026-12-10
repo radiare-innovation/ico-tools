@@ -189,7 +189,7 @@ class RealRuntime:
         time.sleep(seconds)
 
     def is_tty(self) -> bool:
-        return bool(sys.stdin.isatty())
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
 
     def prompt(self, message: str = "") -> str:
         return input(message)
@@ -201,35 +201,119 @@ class RealRuntime:
         return int(shutil.disk_usage(path).free)
 
 
+def fmt_bytes(num_bytes: int) -> str:
+    val = float(max(0, int(num_bytes)))
+    if val < 1024:
+        return f"{int(val)} B"
+    if val < 1024 ** 2:
+        return f"{val / 1024:.1f} KiB"
+    if val < 1024 ** 3:
+        return f"{val / (1024 ** 2):.1f} MiB"
+    return f"{val / (1024 ** 3):.2f} GiB"
+
+
+def fmt_elapsed(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
 class RunContext:
     """Per-run execution state and runtime-backed Azure CLI/REST helpers."""
 
-    def __init__(self, runtime: Any, verbose: bool = False) -> None:
+    def __init__(self, runtime: Any, verbose: bool = False, non_interactive: bool = False) -> None:
         self.rt = runtime
         self.verbose = verbose
+        self.non_interactive = non_interactive
+        self.live_tty = bool(runtime.is_tty() and not non_interactive)
+        self._live_active = False
+        self._last_progress_hb = -1e9
         self.log_lines: List[str] = []
         self._arm_token: Optional[str] = None
 
     def utc_iso(self) -> str:
         return self.rt.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    def clear_status(self) -> None:
+        if self._live_active:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+            self._live_active = False
+
+    def status(self, msg: str) -> None:
+        if self.live_tty:
+            sys.stdout.write(f"\r\033[K{msg}")
+            sys.stdout.flush()
+            self._live_active = True
+
+    def progress_tick(self, msg: str, interval_seconds: float = 15.0) -> None:
+        if self.live_tty:
+            self.status(f"  ... {msg}")
+            return
+        now = self.rt.now()
+        if now - self._last_progress_hb >= interval_seconds:
+            self._last_progress_hb = now
+            self.heartbeat(msg)
+
+    def log_only(self, msg: str) -> None:
+        ts = self.rt.utc_now().strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}" if msg else ""
+        self.log_lines.append(line)
+
     def log(self, msg: str = "", err: bool = False) -> None:
+        self.clear_status()
         ts = self.rt.utc_now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}" if msg else ""
         self.log_lines.append(line)
         stream = sys.stderr if err else sys.stdout
         print(msg, file=stream, flush=True)
 
+    def step(self, num: int, title: str, subtitle: str) -> None:
+        self.log(f"\n[{num}/5] {title}")
+        if subtitle:
+            self.log(f"  {subtitle}")
+
+    def milestone(
+        self,
+        done: int,
+        total: int,
+        tag: str,
+        msg: str,
+        *,
+        always_print: bool = False,
+    ) -> None:
+        ts = self.rt.utc_now().strftime("%H:%M:%S")
+        entry = f"[{done}/{total}] [{tag}] {msg}"
+        self.log_lines.append(f"[{ts}] {entry}")
+        if self.live_tty:
+            if always_print or self.verbose or tag in ("WARN", "FAIL"):
+                self.clear_status()
+                print(f"  {entry}", flush=True)
+            else:
+                self.status(f"  {entry}")
+        else:
+            print(f"[{ts}] {entry}", flush=True)
+
     def debug(self, msg: str) -> None:
+        self.log_only(f"  [verbose] {msg}")
         if self.verbose:
-            self.log(f"  [verbose] {msg}")
+            self.clear_status()
+            print(f"  [verbose] {msg}", flush=True)
 
     def heartbeat(self, msg: str) -> None:
-        self.log(f"  ... {msg}")
+        ts = self.rt.utc_now().strftime("%H:%M:%S")
+        self.log_lines.append(f"[{ts}]   ... {msg}")
+        if self.live_tty:
+            self.status(f"  ... {msg}")
+        else:
+            print(f"[{ts}]   ... {msg}", flush=True)
+
+    def prompt(self, message: str = "") -> str:
+        self.clear_status()
+        return self.rt.prompt(message)
 
     def confirm_prompt(self, prompt_text: str) -> bool:
         try:
-            reply = self.rt.prompt(f"{prompt_text} [yes/N]: ").strip().lower()
+            reply = self.prompt(f"{prompt_text} [yes/N]: ").strip().lower()
         except EOFError:
             return False
         return reply in ("yes", "y")
@@ -495,6 +579,7 @@ def parse_args(argv: Sequence[str]) -> Dict[str, Any]:
         "trigger_only": False,
         "max_poll_seconds": 1800,
         "verbose": False,
+        "explicit_flags": set(),
     }
     bool_flags = {
         "--include-current-month": "include_current_month",
@@ -542,10 +627,12 @@ def parse_args(argv: Sequence[str]) -> Dict[str, Any]:
                 has_inline = False
 
             if flag in bool_flags:
+                key = bool_flags[flag]
                 if has_inline and val is not None:
-                    opts[bool_flags[flag]] = val.lower() in ("1", "true", "yes")
+                    opts[key] = val.lower() in ("1", "true", "yes")
                 else:
-                    opts[bool_flags[flag]] = True
+                    opts[key] = True
+                opts["explicit_flags"].add(key)
             elif flag in val_flags:
                 if not has_inline:
                     if i + 1 >= len(argv):
@@ -568,6 +655,7 @@ def parse_args(argv: Sequence[str]) -> Dict[str, Any]:
                         opts["months_explicit"] = True
                 else:
                     opts[key] = val
+                opts["explicit_flags"].add(key)
             else:
                 print(f"ERROR: Unknown flag: {flag}", file=sys.stderr)
                 raise _CliExit(2)
@@ -1621,8 +1709,14 @@ def run_direct_cost_details_month(
         return {"status": "NoData", "files": [], "bytes": 0, "rows": 0}, None
 
     manifest_data: Optional[Dict[str, Any]] = None
-    for _ in range(60):
+    poll_start = ctx.rt.now()
+    for poll_iter in range(1, 61):
         ctx.rt.sleep(6)
+        elapsed_str = fmt_elapsed(ctx.rt.now() - poll_start)
+        if ctx.live_tty:
+            ctx.status(f"  ... Polling direct {metric} [{ym_str}] (attempt {poll_iter}/60, elapsed {elapsed_str})")
+        elif poll_iter == 1 or poll_iter % 5 == 0:
+            ctx.heartbeat(f"Polling direct {metric} [{ym_str}] (attempt {poll_iter}/60, elapsed {elapsed_str})")
         presp = ctx.rt.http_request("GET", loc, headers={"Authorization": f"Bearer {token}"}, timeout=60)
         if presp.status == 204:
             return {"status": "NoData", "files": [], "bytes": 0, "rows": 0}, None
@@ -1694,17 +1788,19 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
     sub_by_id = {s["id"]: s for s in enabled_subs}
 
     candidates: List[Dict[str, Any]] = []
+    ctx.progress_tick("Discovering Azure Billing Accounts & Profiles...")
     bas, ba_err = ctx.az_rest_paged(
         f"{ARM_BASE}/providers/Microsoft.Billing/billingAccounts?api-version={BILLING_API_VERSION}"
     )
 
-    for ba in bas:
+    for ba_idx, ba in enumerate(bas, 1):
         ba_id = ba.get("id", "")
         ba_name = ba.get("name", "")
         props = ba.get("properties") or {}
         agreement = props.get("agreementType", "Unknown")
         acct_type = props.get("accountType", "")
         display = props.get("displayName") or ba_name
+        ctx.progress_tick(f"Inspecting Billing Account [{ba_idx}/{len(bas)}]: {display}")
 
         bsubs, _ = ctx.az_rest_paged(f"{ARM_BASE}{ba_id}/billingSubscriptions?api-version={BILLING_API_VERSION}")
         bp_subs: Dict[str, List[str]] = {}
@@ -1754,6 +1850,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
                         "agreement_type": agreement,
                         "account_type": acct_type,
                         "billing_account_id": ba_name,
+                        "billing_account_display": display,
                         "billing_profile_id": bp_name,
                         "label": f"MCA Billing Profile '{bp_disp}' ({bp_name}, {acct_type}, {bp_curr or '?'})",
                         "currency": bp_curr,
@@ -1772,6 +1869,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
                     "agreement_type": agreement,
                     "account_type": acct_type,
                     "billing_account_id": ba_name,
+                    "billing_account_display": display,
                     "billing_profile_id": None,
                     "label": f"MCA Billing Account '{display}' ({acct_type}, all profiles)",
                     "currency": "",
@@ -1791,6 +1889,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
                     "agreement_type": agreement,
                     "account_type": acct_type,
                     "billing_account_id": ba_name,
+                    "billing_account_display": display,
                     "billing_profile_id": None,
                     "label": f"EA Billing Account / Enrollment '{display}' ({ba_name})",
                     "currency": "",
@@ -1810,6 +1909,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
                     "agreement_type": agreement,
                     "account_type": acct_type,
                     "billing_account_id": ba_name,
+                    "billing_account_display": display,
                     "billing_profile_id": None,
                     "label": f"MPA / CSP Billing Account '{display}' ({ba_name}) [CHANNEL PARTNER]",
                     "currency": "",
@@ -1821,9 +1921,11 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
                 }
             )
 
-    for s in enabled_subs:
+    total_subs = len(enabled_subs)
+    for sub_idx, s in enumerate(enabled_subs, 1):
         sid = s["id"]
         sname = s.get("name", sid)
+        ctx.progress_tick(f"Inspecting enabled subscriptions [{sub_idx}/{total_subs}]: {sname}")
         sub_detail, _ = ctx.az_rest("GET", f"{ARM_BASE}/subscriptions/{sid}?api-version=2022-12-01")
         quota = ((sub_detail or {}).get("subscriptionPolicies") or {}).get("quotaId", "")
         is_csp_sub = "CSP" in quota.upper()
@@ -1836,6 +1938,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
                 "agreement_type": quota or "Subscription",
                 "account_type": "",
                 "billing_account_id": "",
+                "billing_account_display": "",
                 "billing_profile_id": None,
                 "label": f"Subscription '{sname}' ({sid}, quota={quota or 'unknown'})",
                 "currency": "",
@@ -1846,6 +1949,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
                 "is_channel_partner": is_csp_sub,
             }
         )
+    ctx.clear_status()
 
     def rank_key(c: Mapping[str, Any]) -> Tuple[int, int, int]:
         has_linked = 0 if c["linked_azure_subscriptions"] else 1
@@ -1865,21 +1969,76 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
     }
 
 
+def _warn_uncovered_azure_scopes(
+    ctx: RunContext,
+    selected: Mapping[str, Any],
+    topo: Mapping[str, Any],
+) -> None:
+    enabled_subs = topo.get("enabled_subscriptions") or []
+    all_enabled_ids = {s["id"] for s in enabled_subs}
+    selected_sub_ids = set(selected.get("linked_azure_subscriptions") or [])
+    uncovered_subs = sorted(all_enabled_ids - selected_sub_ids)
+
+    cands = topo.get("candidates") or []
+    other_azure_bps = [
+        c
+        for c in cands
+        if c["scope_level"] == "billing_profile"
+        and c["scope"].rstrip("/").lower() != selected["scope"].rstrip("/").lower()
+        and c.get("linked_azure_subscriptions")
+        and (
+            selected["scope_level"] != "billing_account"
+            or c.get("billing_account_id") != selected.get("billing_account_id")
+        )
+    ]
+
+    if not uncovered_subs and not other_azure_bps:
+        return
+
+    parts: List[str] = []
+    if uncovered_subs:
+        parts.append(f"{len(uncovered_subs)} of {len(all_enabled_ids)} enabled subscription(s)")
+    if other_azure_bps:
+        parts.append(f"{len(other_azure_bps)} other Azure-owning Billing Profile(s)")
+    ctx.log(
+        f"  [WARN] Single-scope run: {' and '.join(parts)} remain outside this run "
+        "(v2 isolates one billing scope per manifest.json for invoice and currency integrity)."
+    )
+    other_bp_sub_ids = {
+        sid for bp in other_azure_bps for sid in (bp.get("linked_azure_subscriptions") or [])
+    }
+    standalone_uncovered = [sid for sid in uncovered_subs if sid not in other_bp_sub_ids]
+    for bp in other_azure_bps[:3]:
+        ctx.log(
+            f"         Additional Billing Profile: {bp['label']} "
+            f"(covers {len(bp['linked_azure_subscriptions'])} of {len(all_enabled_ids)} enabled subscriptions)"
+        )
+        ctx.log(f"           -> Run separately with: --scope {bp['scope']}")
+    if standalone_uncovered:
+        ctx.log(
+            f"         Additional standalone/PAYG subscription(s): {len(standalone_uncovered)} outside any listed Billing Profile; "
+            f"run separately with --scope /subscriptions/{standalone_uncovered[0]}."
+        )
+
+
 def select_scope(ctx: RunContext, opts: Mapping[str, Any], topo: Mapping[str, Any]) -> Dict[str, Any]:
     cands = topo["candidates"]
     if not cands:
         ctx.log("ERROR: No Azure billing scopes or enabled subscriptions found.", err=True)
         raise _CliExit(1)
 
+    total_enabled = len(topo["enabled_subscriptions"])
+
     if opts["scope"]:
         target = opts["scope"].rstrip("/")
         for c in cands:
             if c["scope"].rstrip("/").lower() == target.lower():
+                _warn_uncovered_azure_scopes(ctx, c, topo)
                 return c
         is_bp = "/billingProfiles/" in target
         is_ba = "/billingAccounts/" in target
         is_sub = target.startswith("/subscriptions/")
-        return {
+        explicit = {
             "scope": target,
             "scope_level": "billing_profile" if is_bp else ("billing_account" if is_ba else ("subscription" if is_sub else "custom")),
             "contract_topology": "mca" if is_bp else ("ea_or_mca" if is_ba else "subscription"),
@@ -1895,27 +2054,127 @@ def select_scope(ctx: RunContext, opts: Mapping[str, Any], topo: Mapping[str, An
             "invoice_max": None,
             "is_channel_partner": False,
         }
+        return explicit
 
     if opts["dry_run"] or opts["non_interactive"] or not ctx.rt.is_tty():
-        return cands[0]
+        chosen = cands[0]
+        _warn_uncovered_azure_scopes(ctx, chosen, topo)
+        return chosen
 
-    ctx.log("\nDiscovered Azure billing scopes:")
-    for idx, c in enumerate(cands, 1):
-        linked_str = f"{len(c['linked_azure_subscriptions'])} Azure sub(s)"
-        inv_str = f", {c['invoice_count']} invoices ({c['invoice_min']}..{c['invoice_max']})" if c.get("invoice_count") else ""
+    parent_cands = [c for c in cands if c["scope_level"] in ("billing_account", "billing_profile")]
+    sub_cands = [c for c in cands if c["scope_level"] == "subscription"]
+
+    ctx.log("")
+    ctx.log("One billing scope is extracted per run to keep invoices, currency, and commercial pricing isolated.")
+    if any(c.get("contract_topology") == "mca" for c in parent_cands):
+        ctx.log(
+            "On MCA accounts, a Billing Profile is recommended because Invoices and Price Sheets are scoped per Billing Profile."
+        )
+    ctx.log(f"\nDiscovered Azure billing scopes (total enabled subscriptions visible: {total_enabled}):")
+
+    menu_choices: List[Optional[Dict[str, Any]]] = []
+    has_azure_parent = any(c.get("linked_azure_subscriptions") for c in parent_cands)
+
+    def _add_menu_entry(cand: Dict[str, Any], indent: str, include_invoices: bool = False) -> None:
+        menu_choices.append(cand)
+        idx = len(menu_choices)
+        cov_str = f"covers {len(cand['linked_azure_subscriptions'])} of {total_enabled} enabled subscriptions"
+        inv_str = (
+            f", {cand['invoice_count']} invoices ({cand['invoice_min']}..{cand['invoice_max']})"
+            if (include_invoices and cand.get("invoice_count"))
+            else ""
+        )
         rec = " [recommended]" if idx == 1 else ""
-        ctx.log(f"  [{idx}] {c['label']} — {linked_str}{inv_str}{rec}")
+        ctx.log(f"{indent}[{idx}] {cand['label']} — {cov_str}{inv_str}{rec}")
 
+    def _render_parent_groups(groups_source: List[Dict[str, Any]]) -> None:
+        ba_order: List[str] = []
+        ba_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for c in groups_source:
+            ba_key = c.get("billing_account_id") or c["scope"]
+            if ba_key not in ba_groups:
+                ba_order.append(ba_key)
+                ba_groups[ba_key] = []
+            ba_groups[ba_key].append(c)
+
+        for ba_key in ba_order:
+            group = ba_groups[ba_key]
+            bps = [c for c in group if c["scope_level"] == "billing_profile"]
+            bas = [c for c in group if c["scope_level"] == "billing_account"]
+            if bps:
+                ba_ref = bas[0] if bas else bps[0]
+                ba_disp = ba_ref.get("billing_account_display") or ba_key
+                ba_cov = len(ba_ref.get("linked_azure_subscriptions") or [])
+                ctx.log(
+                    f"  Billing Account: {ba_disp} ({ba_ref['agreement_type']}, "
+                    f"covers {ba_cov} of {total_enabled} enabled subscriptions)"
+                )
+                for c in bps + bas:
+                    _add_menu_entry(c, "    ", include_invoices=True)
+            else:
+                for c in bas:
+                    _add_menu_entry(c, "  ")
+
+    if parent_cands and has_azure_parent:
+        # Group parent Billing Accounts and child Billing Profiles hierarchically,
+        # preserving ranked order so the top-ranked recommended scope is [1].
+        _render_parent_groups(parent_cands)
+        if sub_cands:
+            menu_choices.append(None)  # sentinel for single-subscription fallback
+            fallback_idx = len(menu_choices)
+            ctx.log("  Single-subscription fallback:")
+            ctx.log(
+                f"    [{fallback_idx}] Single individual subscription... "
+                f"({len(sub_cands)} enabled subscription(s) available)"
+            )
+    else:
+        # Either no parent Billing Accounts exist, or all parent Billing Accounts own 0 Azure
+        # subscriptions (e.g., M365-only MCA + standalone PAYG subscriptions): list enabled
+        # subscriptions first to match ranked recommendation cands[0].
+        for c in sub_cands:
+            _add_menu_entry(c, "  ")
+        if parent_cands:
+            ctx.log("  Other Billing Accounts (0 linked Azure subscriptions):")
+            _render_parent_groups(parent_cands)
+
+    selected: Dict[str, Any]
     while True:
         try:
-            reply = ctx.rt.prompt(f"Select scope [1-{len(cands)}] (default 1): ").strip()
+            reply = ctx.prompt(f"Select scope [1-{len(menu_choices)}] (default 1): ").strip()
         except EOFError:
-            return cands[0]
+            selected = menu_choices[0] or cands[0]
+            break
         if not reply:
-            return cands[0]
-        if reply.isdigit() and 1 <= int(reply) <= len(cands):
-            return cands[int(reply) - 1]
+            selected = menu_choices[0] or cands[0]
+            break
+        if reply.isdigit() and 1 <= int(reply) <= len(menu_choices):
+            pick = menu_choices[int(reply) - 1]
+            if pick is None:
+                ctx.log("\nIndividual enabled Azure subscriptions (single-subscription fallback):")
+                for s_idx, sc in enumerate(sub_cands, 1):
+                    ctx.log(
+                        f"  [{s_idx}] {sc['label']} — covers 1 of {total_enabled} enabled subscriptions"
+                    )
+                while True:
+                    try:
+                        s_reply = ctx.prompt(f"Select subscription [1-{len(sub_cands)}] (default 1): ").strip()
+                    except EOFError:
+                        selected = sub_cands[0]
+                        break
+                    if not s_reply:
+                        selected = sub_cands[0]
+                        break
+                    if s_reply.isdigit() and 1 <= int(s_reply) <= len(sub_cands):
+                        selected = sub_cands[int(s_reply) - 1]
+                        break
+                    ctx.log("  Please enter a valid number.")
+                break
+            selected = pick
+            break
         ctx.log("  Please enter a valid number.")
+
+    _warn_uncovered_azure_scopes(ctx, selected, topo)
+    return selected
 
 
 def show_disclaimer(ctx: RunContext, opts: Mapping[str, Any], effective_mode: str) -> None:
@@ -1967,11 +2226,18 @@ def _build_scope_section(scope_ctx: Mapping[str, Any], commercial_pricing_valid:
     }
 
 
-def _run_collector(argv: Sequence[str], runtime: Any) -> int:
+def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[Dict[str, Any]] = None) -> int:
     opts = parse_args(argv)
-    ctx = RunContext(runtime, verbose=bool(opts["verbose"]))
+    explicit_flags = opts.get("explicit_flags") or set()
+    ctx = RunContext(runtime, verbose=bool(opts["verbose"]), non_interactive=bool(opts["non_interactive"]))
+    if interrupt_state is not None:
+        interrupt_state["ctx"] = ctx
     started_at = ctx.utc_iso()
 
+    early_checkpoint: Optional[Dict[str, Any]] = None
+    early_checkpoint_attempted = False
+    resumed_checkpoint_loaded = False
+    restored_config_note = ""
     if opts["resume"]:
         parts = opts["resume"].rstrip("/").rsplit("/", 1)
         if len(parts) != 2 or not parts[0] or not parts[1]:
@@ -1981,6 +2247,42 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
         opts["run_id"] = parts[1]
         if opts["mode"] == "auto":
             opts["mode"] = "storage"
+        if interrupt_state is not None:
+            interrupt_state["mode"] = "storage"
+            interrupt_state["resume_cmd"] = f"bash scripts/{TOOL_NAME} --resume {opts['dest'].rstrip('/')}/{opts['run_id']}"
+        try:
+            resume_dest = parse_dest_uri(opts["dest"])
+            resume_prefix = f"{resume_dest['prefix']}/{opts['run_id']}".lstrip("/")
+            early_checkpoint_attempted = True
+            raw_cp, cp_err = blob_download_bytes(ctx, resume_dest, f"{resume_prefix}/checkpoint.json")
+            if raw_cp and not cp_err:
+                loaded_cp = json.loads(raw_cp.decode("utf-8"))
+                if isinstance(loaded_cp, dict):
+                    early_checkpoint = loaded_cp
+                    resumed_checkpoint_loaded = True
+                    saved_cfg = loaded_cp.get("config")
+                    if isinstance(saved_cfg, dict):
+                        window_explicit = bool(explicit_flags & {"months", "start_month", "end_month"})
+                        if not window_explicit and saved_cfg.get("start_month") and saved_cfg.get("end_month"):
+                            opts["start_month"] = saved_cfg["start_month"]
+                            opts["end_month"] = saved_cfg["end_month"]
+                        if "include_current_month" not in explicit_flags and "include_current_month" in saved_cfg:
+                            opts["include_current_month"] = bool(saved_cfg["include_current_month"])
+                        if "customer_id" not in explicit_flags and saved_cfg.get("customer_id"):
+                            opts["customer_id"] = str(saved_cfg["customer_id"])
+                        if "scope" not in explicit_flags and saved_cfg.get("scope"):
+                            opts["scope"] = str(saved_cfg["scope"])
+                        if "price_sheet_months" not in explicit_flags and saved_cfg.get("price_sheet_months"):
+                            opts["price_sheet_months"] = str(saved_cfg["price_sheet_months"])
+                        if "keep_exports" not in explicit_flags and "keep_exports" in saved_cfg:
+                            opts["keep_exports"] = bool(saved_cfg["keep_exports"])
+                        restored_config_note = (
+                            f"Restored saved run parameters from checkpoint.json "
+                            f"(window={opts['start_month'] or ''}..{opts['end_month'] or ''}, "
+                            f"customer={opts['customer_id']}, price_sheet={opts['price_sheet_months']})."
+                        )
+        except Exception as exc:
+            ctx.log(f"  [WARN] Could not parse remote checkpoint.json ({exc}); starting fresh.")
 
     run_id = opts["run_id"] or f"run-{ctx.rt.utc_now().strftime('%Y%m%dT%H%M%SZ')}"
     window = resolve_window(opts, ctx.rt.utc_now().date())
@@ -1992,9 +2294,20 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
     ctx.log(f"  Mode       : {opts['mode']}{' (dry-run)' if opts['dry_run'] else ''}")
     ctx.log(f"  Run ID     : {run_id}")
     ctx.log("======================================================================")
+    ctx.log("Run Plan:")
+    ctx.log("  [1/5]-[2/5] Read-only discovery, scope selection, and pre-flight checks (zero writes)")
+    ctx.log("  [3/5]-[5/5] Write phase: exports billing data to your destination, then writes manifest & handoff")
+    ctx.log("  Cleanup   : Temporary Cost Management export definitions are removed on completion (unless --keep-exports); staged blobs are never auto-deleted")
+    ctx.log("  Interrupt : Storage mode checkpoints verified months to checkpoint.json for safe --resume; direct mode runs in a single pass")
+    if restored_config_note:
+        ctx.log(f"  [OK] {restored_config_note}")
 
     # 1. Discover topology & select scope
-    ctx.log("\n[1/5] Discovering Azure billing topology and scopes...")
+    ctx.step(
+        1,
+        "Discovery & Scope",
+        "Read-only: inspects your signed-in Azure account, billing hierarchy, and enabled subscriptions.",
+    )
     topo = discover_azure_topology(ctx, window)
     ctx.log(f"  Signed in as : {topo['signed_in_user']} (tenant: {topo['tenant_id']})")
     ctx.log(f"  Enabled subs : {len(topo['enabled_subscriptions'])}")
@@ -2023,13 +2336,18 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             if opts["non_interactive"] or not ctx.rt.is_tty():
                 ctx.log("ERROR: Channel Partner topology detected. Pass --allow-channel-partner to proceed.", err=True)
                 raise _CliExit(2)
-            ctx.log("\n  WARNING: Channel Partner (CSP/MPA) topology detected (commercial_pricing_valid=false).")
+            ctx.log("\n  [WARN] Channel Partner (CSP/MPA) topology detected (commercial_pricing_valid=false).")
+            ctx.log("  Context: CSP/MPA exports show retail/partner visibility rates rather than contracted invoice prices.")
             if not ctx.confirm_prompt("Proceed anyway knowing commercial pricing is non-contracted?"):
                 ctx.log("Aborted due to Channel Partner gate.")
                 raise _CliExit(2)
 
     # 2. Decide effective mode & run pre-flight checks
-    ctx.log("\n[2/5] Running pre-flight checks...")
+    ctx.step(
+        2,
+        "Pre-flight & Permissions",
+        "Read-only: verifies destination storage, permissions, and extraction window before any writes begin.",
+    )
     effective_mode = opts["mode"]
     if effective_mode == "auto":
         if opts["dest"]:
@@ -2038,6 +2356,8 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             effective_mode = "direct"
         else:
             effective_mode = "storage"
+    if interrupt_state is not None:
+        interrupt_state["mode"] = effective_mode
 
     dest_ctx: Optional[Dict[str, Any]] = None
     prereq_ok = True
@@ -2069,7 +2389,7 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             else:
                 ctx.log(f"  BYO --dest   : OK ({dest_ctx['uri']}, region={dest_ctx['location']}, auth={dest_ctx['auth_mode']})")
                 for w in dest_ctx["warnings"]:
-                    ctx.log(f"  WARNING: Storage: {w}")
+                    ctx.log(f"  [WARN] Storage: {w}")
     else:
         if window["months"] > DIRECT_MAX_MONTHS:
             ctx.log(
@@ -2199,12 +2519,13 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             ctx.log(f"ERROR: {e}", err=True)
         return 2 if not opts["dest"] else 1
 
-    # Disclaimer + ACL review
+    # Disclaimer + ACL review (post-pre-flight, before any writes)
     show_disclaimer(ctx, opts, effective_mode)
     if not opts["skip_acl_review"]:
-        ctx.log(f"\nRole assignments for {topo['signed_in_user']}:")
+        ctx.log("\nLeast-privilege check: verify the signed-in account holds only read/staging permissions before writes begin.")
+        ctx.log(f"Role assignments for {topo['signed_in_user']}:")
         r = ctx.run_cmd(["az", "role", "assignment", "list", "--assignee", topo["signed_in_user"], "--all", "-o", "table"])
-        ctx.log(r.stdout.strip() if r.returncode == 0 else "  WARNING: Could not list ARM role assignments.")
+        ctx.log(r.stdout.strip() if r.returncode == 0 else "  [WARN] Could not list ARM role assignments.")
         if not opts["non_interactive"] and ctx.rt.is_tty():
             if not ctx.confirm_prompt("Review the role assignments above. Type 'yes' to continue"):
                 ctx.log("Aborted.")
@@ -2215,34 +2536,54 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
     local_out_dir = opts["out"] or f"./azure_v2_{run_id}"
     if effective_mode == "direct":
         os.makedirs(local_out_dir, exist_ok=True)
+    elif dest_ctx is not None and interrupt_state is not None:
+        interrupt_state["mode"] = "storage"
+        interrupt_state["resume_cmd"] = f"bash scripts/{TOOL_NAME} --resume {dest_ctx['uri']}/{run_id}"
 
-    # Load or initialize remote checkpoint.json
+    # Load or initialize remote checkpoint.json (storage mode only; direct mode is single-pass)
     checkpoint_blob = f"{run_prefix}/checkpoint.json"
+    checkpoint_config = {
+        "start_month": window["start_month"],
+        "end_month": window["end_month"],
+        "months": window["months"],
+        "include_current_month": window["include_current_month"],
+        "customer_id": opts["customer_id"],
+        "scope": scope_ctx["scope"],
+        "price_sheet_months": opts["price_sheet_months"],
+        "keep_exports": bool(opts["keep_exports"]),
+    }
     checkpoint: Dict[str, Any] = {
         "run_id": run_id,
         "scope": scope_ctx["scope"],
+        "config": dict(checkpoint_config),
         "completed": {},
         "queued": {},
         "exports": {},
     }
     if effective_mode == "storage" and opts["resume"] and dest_ctx is not None:
-        raw_cp, cp_err = blob_download_bytes(ctx, dest_ctx, checkpoint_blob)
-        if raw_cp and not cp_err:
-            checkpoint = json.loads(raw_cp.decode("utf-8"))
-            checkpoint.setdefault("completed", {})
-            checkpoint.setdefault("queued", {})
-            checkpoint.setdefault("exports", {})
-            done_cnt = sum(len(v) for v in checkpoint["completed"].values())
-            q_cnt = sum(len(v) for v in checkpoint["queued"].values())
-            ctx.log(f"  Resumed checkpoint.json ({done_cnt} completed, {q_cnt} queued month(s)).")
+        if early_checkpoint is not None:
+            checkpoint = early_checkpoint
+        elif not early_checkpoint_attempted:
+            raw_cp, cp_err = blob_download_bytes(ctx, dest_ctx, checkpoint_blob)
+            if raw_cp and not cp_err:
+                try:
+                    loaded_cp = json.loads(raw_cp.decode("utf-8"))
+                    if isinstance(loaded_cp, dict):
+                        checkpoint = loaded_cp
+                        resumed_checkpoint_loaded = True
+                except (ValueError, UnicodeDecodeError) as exc:
+                    ctx.log(f"  [WARN] Could not parse remote checkpoint.json ({exc}); starting fresh.")
+        checkpoint.setdefault("completed", {})
+        checkpoint.setdefault("queued", {})
+        checkpoint.setdefault("exports", {})
+        checkpoint["scope"] = scope_ctx["scope"]
+        checkpoint["config"] = dict(checkpoint_config)
 
     def save_checkpoint() -> None:
+        if effective_mode != "storage" or dest_ctx is None:
+            return
         payload = json.dumps(checkpoint, indent=2).encode("utf-8")
-        if effective_mode == "storage" and dest_ctx is not None:
-            blob_upload_bytes(ctx, dest_ctx, checkpoint_blob, payload, "application/json")
-        else:
-            with open(os.path.join(local_out_dir, "checkpoint.json"), "wb") as f:
-                f.write(payload)
+        blob_upload_bytes(ctx, dest_ctx, checkpoint_blob, payload, "application/json")
 
     datasets: List[Dict[str, Any]] = []
     covered_actual_months: List[str] = []
@@ -2250,7 +2591,18 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
 
     # 3. Execute bulk datasets
     if effective_mode == "storage" and dest_ctx is not None:
-        ctx.log("\n[3/5] Running server-side Microsoft.CostManagement/exports (Parquet + Snappy)...")
+        ctx.step(
+            3,
+            "Billing & Usage Extraction",
+            "Write phase: runs temporary Cost Management Parquet/CSV exports into your staging container and verifies each month.",
+        )
+        resume_cmd = f"bash scripts/{TOOL_NAME} --resume {dest_ctx['uri']}/{run_id}"
+        ctx.log("  --------------------------------------------------------------------")
+        ctx.log("  Checkpointing (SAFE TO DISCONNECT):")
+        ctx.log(f"    State file : {dest_ctx['uri']}/{run_id}/checkpoint.json")
+        ctx.log("    Rule       : Only verified months are checkpointed; failed or interrupted months retry automatically without duplicates.")
+        ctx.log(f"    Resume cmd : {resume_cmd}")
+        ctx.log("  --------------------------------------------------------------------")
         run_suffix = re.sub(r"[^a-zA-Z0-9]", "", run_id)[-8:].lower() or "run"
         export_specs: List[Dict[str, Any]] = [
             {
@@ -2366,6 +2718,27 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                         }
                     )
 
+        if resumed_checkpoint_loaded:
+            total_planned_units = sum(len(s["months"]) for s in export_specs)
+            verified_units = sum(
+                1
+                for s in export_specs
+                for m in s["months"]
+                if m in checkpoint["completed"].get(s["name"], {})
+            )
+            queued_units = sum(
+                1
+                for s in export_specs
+                for m in s["months"]
+                if m not in checkpoint["completed"].get(s["name"], {})
+                and m in checkpoint["queued"].get(s["name"], {})
+            )
+            remaining_units = max(0, total_planned_units - verified_units - queued_units)
+            ctx.log(
+                f"  Resume summary: {verified_units}/{total_planned_units} verified (skipping), "
+                f"{queued_units} queued (polling), {remaining_units} remaining/failed (will run)"
+            )
+
         # Phase 3A: Ensure reusable export definitions exist
         active_specs: List[Dict[str, Any]] = []
         exports_to_cleanup: List[str] = []
@@ -2381,27 +2754,24 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             cp_q = checkpoint["queued"].setdefault(ds_name, {})
 
             if all(m in cp_done for m in spec["months"]):
-                ctx.log(f"\n  Dataset: {ds_name} — all {len(spec['months'])} month(s) already completed in checkpoint.json")
+                ctx.log(f"  [SKIP] {ds_name}: all {len(spec['months'])} month(s) already verified in checkpoint.json")
                 if existing_exp:
                     exports_to_cleanup.append(existing_exp)
                 active_specs.append(spec)
                 continue
 
             if existing_exp and all(m in cp_done or m in cp_q for m in spec["months"]):
-                ctx.log(f"\n  Dataset: {ds_name} — reusing queued export {exp_name} from checkpoint.json")
+                ctx.log(f"  [OK] {ds_name}: reusing queued export {exp_name} from checkpoint.json")
                 exports_to_cleanup.append(exp_name)
                 active_specs.append(spec)
                 continue
 
-            ctx.log(
-                f"\n  Dataset: {ds_name} ({spec['azure_type']}, {spec['azure_format']}/{spec['azure_compression']}, "
-                f"{len(spec['months'])} month(s))"
-            )
+            ctx.status(f"  ... Preparing export definition for {ds_name} ({len(spec['months'])} month(s))...")
             info, create_err = ensure_export_definition(
                 ctx, scope_ctx["scope"], exp_name, spec, dest_ctx, root_folder, window["today_utc"]
             )
             if create_err or not info:
-                ctx.log(f"    WARNING: Export create failed for {ds_name}: {(create_err or '')[:260]}")
+                ctx.log(f"  [WARN] Export create failed for {ds_name}: {(create_err or '')[:260]}")
                 coverage_gaps.append(
                     {
                         "dataset": ds_name,
@@ -2433,15 +2803,11 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             checkpoint["exports"][ds_name] = exp_name
             exports_to_cleanup.append(exp_name)
             active_specs.append(spec)
-            ctx.log(f"    OK: Export ready: {exp_name} ({info['rbac_note']})")
-
-        resume_cmd = (
-            f"bash {TOOL_NAME} --resume {dest_ctx['uri']}/{run_id} "
-            f"--start-month {window['start_month']} --end-month {window['end_month']} "
-            f"--scope {scope_ctx['scope']} --customer-id {opts['customer_id']} "
-            f"--price-sheet-months {opts['price_sheet_months']} "
-            "--non-interactive --skip-disclaimer --skip-acl-review"
-        )
+            ctx.log(
+                f"  [OK] {ds_name}: export ready ({spec['azure_format']}/{spec['azure_compression']}, "
+                f"{len(spec['months'])} month(s))"
+            )
+            ctx.debug(f"Export definition {exp_name}: {info['rbac_note']}")
 
         # Phase 3B: Concurrent 12-month wave batching (queue -> checkpoint -> poll per wave)
         waves = [
@@ -2449,6 +2815,14 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             for i in range(0, len(window["month_list"]), WAVE_SIZE_MONTHS)
         ]
         all_terminal = True
+        total_active_units = sum(len(s["months"]) for s in active_specs)
+        completed_units = sum(
+            1
+            for s in active_specs
+            for m in s["months"]
+            if m in checkpoint["completed"].get(s["name"], {})
+        )
+        phase3_start = ctx.rt.now()
 
         for wave_idx, wave_months in enumerate(waves, 1):
             wave_set = set(wave_months)
@@ -2459,9 +2833,12 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             if not wave_has_work:
                 continue
 
+            wave_total_units = sum(
+                1 for spec in active_specs for m in spec["months"] if m in wave_set
+            )
             ctx.log(
-                f"\n  [Wave {wave_idx}/{len(waves)}] Processing {len(wave_months)} month(s): "
-                f"{wave_months[0]} .. {wave_months[-1]}"
+                f"\n  Wave {wave_idx}/{len(waves)} ({wave_months[0]} .. {wave_months[-1]}, "
+                f"{wave_total_units} export unit(s)):"
             )
             for spec in active_specs:
                 ds_name = spec["name"]
@@ -2471,42 +2848,43 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                 spec_wave_months = [m for m in spec["months"] if m in wave_set]
                 for ym in spec_wave_months:
                     if ym in cp_done:
-                        ctx.log(f"    skip {ds_name} [{ym}]: already completed in checkpoint.json")
+                        ctx.milestone(
+                            completed_units,
+                            total_active_units,
+                            "SKIP",
+                            f"{ds_name} [{ym}] verified in checkpoint",
+                        )
                         continue
                     if ym in cp_q:
-                        ctx.log(f"    skip {ds_name} [{ym}]: already queued in checkpoint.json (will poll)")
+                        ctx.log_only(f"skip trigger {ds_name} [{ym}]: already queued in checkpoint.json (will poll)")
                         continue
+                    ctx.status(
+                        f"  ... Wave {wave_idx}/{len(waves)} queuing [{completed_units}/{total_active_units}] "
+                        f"{ds_name} [{ym}] (elapsed {fmt_elapsed(ctx.rt.now() - phase3_start)})"
+                    )
                     trig = trigger_export_month(ctx, scope_ctx["scope"], exp_name, ym, window["today_utc"])
                     if trig["ok"]:
                         cp_q[ym] = trig
-                        ctx.log(f"    queued {ds_name} [{ym}]")
+                        ctx.log_only(f"queued {ds_name} [{ym}]")
                     else:
                         # Never checkpoint failed triggers in completed so --resume retries them
-                        ctx.log(f"    FAILED {ds_name} [{ym}]: TriggerFailed — {trig['error'][:220]}")
+                        ctx.milestone(
+                            completed_units,
+                            total_active_units,
+                            "FAIL",
+                            f"{ds_name} [{ym}] TriggerFailed: {trig['error'][:200]}",
+                        )
                     ctx.rt.sleep(2)
             save_checkpoint()
 
             if opts["trigger_only"]:
                 ctx.log(
-                    f"\n--trigger-only set: Wave {wave_idx}/{len(waves)} months queued in Azure Cost Management "
+                    f"\n  [OK] --trigger-only set: Wave {wave_idx}/{len(waves)} months queued in Azure Cost Management "
                     "and recorded in remote checkpoint.json."
                 )
-                ctx.log("Re-run once Azure completes processing (~10-25 min parallel batch wait):")
-                ctx.log(f"  {resume_cmd}")
-                return 0
-
-            has_wave_queued = any(
-                any(m in checkpoint["queued"].get(spec["name"], {}) for m in spec["months"] if m in wave_set)
-                for spec in active_specs
-            )
-            if has_wave_queued:
-                ctx.log("\n  --------------------------------------------------------------------")
-                ctx.log(f"  SAFE TO DISCONNECT: Wave {wave_idx}/{len(waves)} months are queued in Azure Cost Management")
-                ctx.log("  and checkpoint.json is saved remotely. Polling in-place with")
-                ctx.log("  periodic Cloud Shell heartbeats (~10-25 min parallel batch wait).")
-                ctx.log("  If Cloud Shell disconnects or you press Ctrl+C, resume cleanly with:")
+                ctx.log("  Re-run once Azure completes processing (~10-25 min parallel batch wait):")
                 ctx.log(f"    {resume_cmd}")
-                ctx.log("  --------------------------------------------------------------------")
+                return 0
 
             poll_start = ctx.rt.now()
             poll_deadline = poll_start + opts["max_poll_seconds"]
@@ -2546,9 +2924,12 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                                 # Unreadable native manifest or missing dataRowCount: failed/retryable, never EmptyData
                                 cp_q.pop(ym, None)
                                 changed = True
-                                ctx.log(
-                                    f"    FAILED {ds_name} [{ym}]: {inspected.get('error', 'manifest unreadable')} "
-                                    "(not checkpointed; retryable via --resume)"
+                                ctx.milestone(
+                                    completed_units,
+                                    total_active_units,
+                                    "FAIL",
+                                    f"{ds_name} [{ym}]: {inspected.get('error', 'manifest unreadable')} "
+                                    "(not checkpointed; retryable via --resume)",
                                 )
                             else:
                                 eff_status = "EmptyData" if inspected["total_rows"] == 0 else "Completed"
@@ -2560,22 +2941,35 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                                 }
                                 cp_q.pop(ym, None)
                                 changed = True
-                                ctx.log(
-                                    f"    done {ds_name} [{ym}]: {eff_status} — {len(inspected['files'])} file(s), "
-                                    f"{inspected['total_rows']} rows, {inspected['total_bytes']} bytes"
+                                completed_units += 1
+                                ctx.milestone(
+                                    completed_units,
+                                    total_active_units,
+                                    "OK",
+                                    f"{ds_name} [{ym}]: {eff_status} — {len(inspected['files'])} file(s), "
+                                    f"{inspected['total_rows']} rows, {fmt_bytes(inspected['total_bytes'])}",
                                 )
                         elif st in ("NewDataNotAvailable", "DataNotAvailable"):
                             cp_done[ym] = {"status": st, "files": [], "total_bytes": 0, "total_rows": 0}
                             cp_q.pop(ym, None)
                             changed = True
-                            ctx.log(f"    empty {ds_name} [{ym}]: {st} (zero rows)")
+                            completed_units += 1
+                            ctx.milestone(
+                                completed_units,
+                                total_active_units,
+                                "SKIP",
+                                f"{ds_name} [{ym}]: {st} (zero rows)",
+                            )
                         elif st in ("Failed", "Timeout"):
                             # Never checkpoint Failed/Timeout months in completed so --resume retries them
                             cp_q.pop(ym, None)
                             changed = True
-                            ctx.log(
-                                f"    FAILED {ds_name} [{ym}]: {st} — {str(run.get('error', ''))[:200]} "
-                                "(not checkpointed; retryable via --resume)"
+                            ctx.milestone(
+                                completed_units,
+                                total_active_units,
+                                "FAIL",
+                                f"{ds_name} [{ym}]: {st} — {str(run.get('error', ''))[:200]} "
+                                "(not checkpointed; retryable via --resume)",
                             )
                         else:
                             # Non-terminal states include Queued, InProgress, DataCopying, DataReady
@@ -2589,19 +2983,26 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                     break
                 if ctx.rt.now() >= poll_deadline:
                     ctx.log(
-                        f"  WARNING: Reached --max-poll-seconds ({opts['max_poll_seconds']}s) on Wave {wave_idx}/{len(waves)} "
+                        f"  [WARN] Reached --max-poll-seconds ({opts['max_poll_seconds']}s) on Wave {wave_idx}/{len(waves)} "
                         f"with {pending_total} run(s) still pending ({status_counts}). "
-                        f"Keeping export definitions alive; re-run with --resume {dest_ctx['uri']}/{run_id}."
+                        f"Keeping export definitions alive; re-run with: {resume_cmd}"
                     )
                     break
-                elapsed = int(ctx.rt.now() - poll_start)
+                elapsed_str = fmt_elapsed(ctx.rt.now() - poll_start)
                 summary = ", ".join(f"{k}={v}" for k, v in sorted(status_counts.items()))
-                ctx.heartbeat(f"Wave {wave_idx}/{len(waves)}: waiting on {pending_total} export run(s) ({summary}; elapsed {elapsed}s)...")
+                ctx.heartbeat(
+                    f"Wave {wave_idx}/{len(waves)} [{completed_units}/{total_active_units}]: "
+                    f"waiting on {pending_total} run(s) ({summary}; elapsed {elapsed_str})"
+                )
                 ctx.rt.sleep(20)
 
             if not wave_terminal:
                 all_terminal = False
                 break
+            ctx.log(
+                f"  [OK] Wave {wave_idx}/{len(waves)} finished "
+                f"[{completed_units}/{total_active_units}] in {fmt_elapsed(ctx.rt.now() - poll_start)}"
+            )
 
         # Build dataset summaries from checkpoint
         for spec in active_specs:
@@ -2709,21 +3110,33 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                     "files": ds_files,
                 }
             )
+            tag = "OK" if ds_status == "complete" else ("SKIP" if ds_status in ("empty", "no_data") else "WARN")
+            ctx.log(
+                f"  [{tag}] {ds_name}: status={ds_status}, {len(ds_covered)}/{len(spec['months'])} month(s), "
+                f"{ds_rows} rows, {fmt_bytes(ds_bytes)}"
+            )
 
         if not opts["keep_exports"] and all_terminal and exports_to_cleanup:
             ctx.log("\n  Cleaning up temporary Cost Management export definitions (staged blobs preserved)...")
             for exp_name in dict.fromkeys(exports_to_cleanup):
                 derr = delete_export_definition(ctx, scope_ctx["scope"], exp_name)
                 if derr:
-                    ctx.log(f"    WARNING: Could not delete export '{exp_name}': {derr[:180]}")
+                    ctx.log(f"    [WARN] Could not delete export '{exp_name}': {derr[:180]}")
                 else:
-                    ctx.log(f"    deleted temporary export definition: {exp_name}")
+                    ctx.log(f"    [OK] Deleted temporary export definition: {exp_name}")
     else:
-        ctx.log("\n[3/5] Running direct fallback via generateCostDetailsReport (CSV.gz)...")
-        for metric, ds_name, basis, recon, profile in (
+        ctx.step(
+            3,
+            "Billing & Usage Extraction",
+            "Write phase (single-pass direct mode): downloads monthly CSV.gz reports locally (no resumable checkpoint.json).",
+        )
+        direct_specs = (
             ("ActualCost", "usage_actual", "actual", True, "azure.direct.actual_cost.v2"),
             ("AmortizedCost", "usage_amortized", "amortized", False, "azure.direct.amortized_cost.v2"),
-        ):
+        )
+        direct_total = len(direct_specs) * len(window["month_list"])
+        direct_done = 0
+        for metric, ds_name, basis, recon, profile in direct_specs:
             ctx.log(f"\n  Dataset: {ds_name} ({metric}, {len(window['month_list'])} month(s))")
             ds_files = []
             ds_bytes = 0
@@ -2733,26 +3146,38 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
             ds_nodata = []
             exceeded_cap = False
             for ym in window["month_list"]:
+                ctx.status(f"  ... Direct {ds_name} [{direct_done}/{direct_total}] requesting {ym}...")
                 res, err = run_direct_cost_details_month(
                     ctx, scope_ctx["scope"], metric, ym, window["today_utc"], local_out_dir
                 )
+                direct_done += 1
                 if err or not res:
                     ds_failed.append(ym)
-                    ctx.log(f"    FAILED {ym}: {err}")
+                    ctx.milestone(direct_done, direct_total, "FAIL", f"{ds_name} [{ym}]: {err}")
                     continue
                 if res["files"]:
                     ds_covered.append(ym)
                     ds_files.extend(res["files"])
                     ds_bytes += int(res["bytes"])
                     ds_rows += int(res["rows"])
-                    ctx.log(f"    done {ym}: {res['rows']} rows, {res['bytes']} bytes (.csv.gz)")
+                    ctx.milestone(
+                        direct_done,
+                        direct_total,
+                        "OK",
+                        f"{ds_name} [{ym}]: {res['rows']} rows, {fmt_bytes(int(res['bytes']))} (.csv.gz)",
+                    )
                 else:
                     ds_nodata.append(ym)
-                    ctx.log(f"    empty {ym}: {res['status']} (zero rows)")
+                    ctx.milestone(
+                        direct_done,
+                        direct_total,
+                        "SKIP",
+                        f"{ds_name} [{ym}]: {res['status']} (zero rows)",
+                    )
                 if ds_bytes > DIRECT_MAX_BYTES and not opts["force_direct"]:
                     exceeded_cap = True
                     ctx.log(
-                        "  WARNING: Exceeded 100 MB direct-mode threshold mid-run; stopping direct download. "
+                        "  [WARN] Exceeded 100 MB direct-mode threshold mid-run; stopping direct download. "
                         "Use --dest for storage mode."
                     )
                     break
@@ -2813,19 +3238,35 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                     "files": ds_files,
                 }
             )
-        save_checkpoint()
+            tag = "OK" if ds_status == "complete" else ("SKIP" if ds_status == "no_data" else "WARN")
+            ctx.log(
+                f"  [{tag}] {ds_name}: status={ds_status}, {len(ds_covered)}/{len(window['month_list'])} month(s), "
+                f"{ds_rows} rows, {fmt_bytes(ds_bytes)}"
+            )
 
     # 4. Collect Commitment Inventory & Recent Utilization API supplements
-    ctx.log("\n[4/5] Collecting tenant-root commitment inventory & recent utilization supplements...")
+    ctx.step(
+        4,
+        "Commitments & Pricing Supplements",
+        "Collects tenant-level Reservation and Savings Plan inventory and recent utilization supplements.",
+    )
     commit_datasets = collect_commitments(
         ctx, scope_ctx["scope"], window, dest_ctx, run_prefix, local_out_dir, limitations
     )
     datasets.extend(commit_datasets)
     for cd in commit_datasets:
-        ctx.log(f"  done {cd['name']}: status={cd['status']}, rows={cd['row_count']}, bytes={cd['total_bytes']}")
+        tag = "OK" if cd["status"] == "complete" else ("SKIP" if cd["status"] in ("empty", "no_data", "skipped") else "WARN")
+        ctx.log(
+            f"  [{tag}] {cd['name']}: status={cd['status']}, rows={cd['row_count']}, "
+            f"size={fmt_bytes(int(cd['total_bytes']))}"
+        )
 
     # 5. Write unified manifest.json (schema_version 2.0), handoff.txt, backfill_checklist.txt, export.log
-    ctx.log("\n[5/5] Writing manifest.json (v2), handoff.txt, and diagnostics...")
+    ctx.step(
+        5,
+        "Manifest & Handoff Package",
+        "Writes unified manifest.json (v2.0), handoff instructions, and full export.log audit trail.",
+    )
     completed_at = ctx.utc_iso()
     any_partial = (
         bool(coverage_gaps)
@@ -2836,7 +3277,9 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
     if not covered_actual_months:
         overall_status = "partial" if any(d["file_count"] > 0 for d in datasets) else "blocked"
 
-    artifacts = ["manifest.json", "checkpoint.json", "handoff.txt", "export.log"]
+    artifacts = ["manifest.json", "handoff.txt", "export.log"]
+    if effective_mode == "storage":
+        artifacts.insert(1, "checkpoint.json")
     if coverage_gaps or limitations:
         artifacts.append("backfill_checklist.txt")
 
@@ -2961,10 +3404,37 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
 
 def main(argv: Sequence[str], runtime: Any = None) -> int:
     rt = runtime if runtime is not None else RealRuntime()
+    interrupt_state: Dict[str, Any] = {"ctx": None, "mode": "auto", "resume_cmd": None}
     try:
-        return _run_collector(argv, rt)
+        return _run_collector(argv, rt, interrupt_state)
     except _CliExit as exc:
         return exc.code
+    except KeyboardInterrupt:
+        ctx_obj = interrupt_state.get("ctx")
+        if ctx_obj is not None:
+            ctx_obj.clear_status()
+        print("\nInterrupted (Ctrl+C).", file=sys.stderr, flush=True)
+        if interrupt_state.get("mode") == "storage" and interrupt_state.get("resume_cmd"):
+            print(
+                "Progress up to the last verified checkpoint in checkpoint.json is preserved.",
+                file=sys.stderr,
+                flush=True,
+            )
+            print("Resume cleanly without duplicates using:", file=sys.stderr, flush=True)
+            print(f"  {interrupt_state['resume_cmd']}", file=sys.stderr, flush=True)
+        elif interrupt_state.get("mode") == "direct":
+            print(
+                "Direct mode runs in a single pass with no resumable checkpoint; re-run the command to start a fresh pass.",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                "Interrupted before extraction writes began; re-run the command when ready.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 130
 
 
 if __name__ == "__main__":

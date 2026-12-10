@@ -48,7 +48,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 TOOL_NAME = "aws_collect.sh"
 TOOL_VERSION = "2.0.0"
@@ -182,6 +182,7 @@ Control, supplements & governance options:
   --skip-regional-ri            Skip regional EC2/RDS DescribeReserved* inventory loop
   --regions CSV                 Restrict regional RI inventory loop to specific regions
   --skip-invoice-summaries      Skip free 36m invoicing:ListInvoiceSummaries control totals
+  --verbose                     Emit per-period and diagnostic detail to terminal
   --version                     Print collector version ({TOOL_VERSION}) and exit
   -h, --help                    Show this help text
 
@@ -221,6 +222,8 @@ def _parse_args(argv: Sequence[str]) -> Dict[str, Any]:
         "skip_regional_ri": False,
         "regions": None,
         "skip_invoice_summaries": False,
+        "verbose": False,
+        "explicit_flags": set(),
     }
     positional: List[str] = []
     i = 0
@@ -255,6 +258,7 @@ def _parse_args(argv: Sequence[str]) -> Dict[str, Any]:
                 try:
                     opts["months"] = int(v)
                     opts["months_explicit"] = True
+                    opts["explicit_flags"].add("months")
                     if opts["months"] < 1 or opts["months"] > 60:
                         raise ValueError()
                 except ValueError:
@@ -266,10 +270,13 @@ def _parse_args(argv: Sequence[str]) -> Dict[str, Any]:
                     raise _ExitCode(2)
             elif flag == "--start-month":
                 opts["start_month"] = need_val()
+                opts["explicit_flags"].add("start_month")
             elif flag == "--end-month":
                 opts["end_month"] = need_val()
+                opts["explicit_flags"].add("end_month")
             elif flag == "--include-current-month":
                 opts["include_current_month"] = True
+                opts["explicit_flags"].add("include_current_month")
             elif flag == "--mode":
                 v = need_val()
                 if v not in ("auto", "storage", "direct"):
@@ -280,10 +287,13 @@ def _parse_args(argv: Sequence[str]) -> Dict[str, Any]:
                     )
                     raise _ExitCode(2)
                 opts["mode"] = v
+                opts["explicit_flags"].add("mode")
             elif flag == "--dest":
                 opts["dest"] = need_val()
+                opts["explicit_flags"].add("dest")
             elif flag == "--export-name":
                 opts["export_name"] = need_val()
+                opts["explicit_flags"].add("export_name")
             elif flag == "--export-kind":
                 v = need_val()
                 if v not in ("cur2", "legacy_cur"):
@@ -294,38 +304,54 @@ def _parse_args(argv: Sequence[str]) -> Dict[str, Any]:
                     )
                     raise _ExitCode(2)
                 opts["export_kind"] = v
+                opts["explicit_flags"].add("export_kind")
             elif flag == "--run-id":
                 opts["run_id"] = need_val()
+                opts["explicit_flags"].add("run_id")
             elif flag == "--resume":
                 opts["resume"] = need_val()
+                opts["explicit_flags"].add("resume")
             elif flag == "--force-direct":
                 opts["force_direct"] = True
+                opts["explicit_flags"].add("force_direct")
             elif flag == "--out":
                 opts["out"] = need_val()
+                opts["explicit_flags"].add("out")
             elif flag == "--profile":
                 opts["profile"] = need_val()
+                opts["explicit_flags"].add("profile")
             elif flag == "--customer-id":
                 opts["customer_id"] = need_val()
+                opts["explicit_flags"].add("customer_id")
             elif flag == "--dry-run":
                 opts["dry_run"] = True
+                opts["explicit_flags"].add("dry_run")
             elif flag == "--non-interactive":
                 opts["non_interactive"] = True
+                opts["explicit_flags"].add("non_interactive")
             elif flag == "--skip-disclaimer":
                 opts["skip_disclaimer"] = True
+                opts["explicit_flags"].add("skip_disclaimer")
             elif flag == "--skip-acl-review":
                 opts["skip_acl_review"] = True
+                opts["explicit_flags"].add("skip_acl_review")
             elif flag == "--allow-channel-partner":
                 opts["allow_channel_partner"] = True
+                opts["explicit_flags"].add("allow_channel_partner")
             elif flag == "--strict":
                 opts["strict"] = True
+                opts["explicit_flags"].add("strict")
             elif flag == "--fallback-cost-explorer":
                 opts["fallback_cost_explorer"] = True
+                opts["explicit_flags"].add("fallback_cost_explorer")
             elif flag == "--include-ce-commitments":
                 opts["include_ce_commitments"] = True
+                opts["explicit_flags"].add("include_ce_commitments")
             elif flag == "--ce-max-pages":
                 v = need_val()
                 try:
                     opts["ce_max_pages"] = int(v)
+                    opts["explicit_flags"].add("ce_max_pages")
                     if opts["ce_max_pages"] < 1:
                         raise ValueError()
                 except ValueError:
@@ -337,10 +363,16 @@ def _parse_args(argv: Sequence[str]) -> Dict[str, Any]:
                     raise _ExitCode(2)
             elif flag == "--skip-regional-ri":
                 opts["skip_regional_ri"] = True
+                opts["explicit_flags"].add("skip_regional_ri")
             elif flag == "--regions":
                 opts["regions"] = [r.strip() for r in need_val().split(",") if r.strip()]
+                opts["explicit_flags"].add("regions")
             elif flag == "--skip-invoice-summaries":
                 opts["skip_invoice_summaries"] = True
+                opts["explicit_flags"].add("skip_invoice_summaries")
+            elif flag == "--verbose":
+                opts["verbose"] = True
+                opts["explicit_flags"].add("verbose")
             else:
                 print(
                     f"ERROR: Unknown flag {flag!r}. Use --help for usage.",
@@ -477,12 +509,21 @@ def _join_s3_key(*parts: Optional[str]) -> str:
 def _fmt_bytes(n: Optional[int]) -> str:
     if n is None:
         return "unknown"
-    v = float(n)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if abs(v) < 1024.0 or unit == "TB":
-            return f"{v:.2f} {unit}" if unit != "B" else f"{int(v)} B"
-        v /= 1024.0
-    return f"{n} B"
+    v = float(max(0, int(n)))
+    if v < 1024.0:
+        return f"{int(v)} B"
+    if v < 1024.0 ** 2:
+        return f"{v / 1024.0:.1f} KiB"
+    if v < 1024.0 ** 3:
+        return f"{v / (1024.0 ** 2):.1f} MiB"
+    if v < 1024.0 ** 4:
+        return f"{v / (1024.0 ** 3):.2f} GiB"
+    return f"{v / (1024.0 ** 4):.2f} TiB"
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
 def _sha256_file(path: str) -> str:
@@ -526,20 +567,107 @@ def _reconciliation_hints(usage_dataset_name: str) -> Dict[str, Any]:
 class _AwsCollector:
     """Per-run stateful orchestrator backed by an injected runtime adapter."""
 
-    def __init__(self, opts: Dict[str, Any], runtime: Any) -> None:
+    def __init__(self, opts: Dict[str, Any], runtime: Any, interrupt_state: Optional[Dict[str, Any]] = None) -> None:
         self.opts = opts
         self.rt = runtime
         self.profile: Optional[str] = opts["profile"]
+        self.verbose: bool = bool(opts.get("verbose"))
+        self.non_interactive: bool = bool(opts.get("non_interactive"))
+        self.live_tty: bool = bool(runtime.is_tty() and not self.non_interactive)
+        self._live_active: bool = False
+        self._last_progress_hb: float = -1e9
         self._log_lock = threading.Lock()
         self.log_lines: List[str] = []
+        self.interrupt_state = interrupt_state
+
+    def _clear_status_unlocked(self) -> None:
+        if self._live_active:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+            self._live_active = False
+
+    def _status_unlocked(self, msg: str) -> None:
+        sys.stdout.write(f"\r\033[K{msg}")
+        sys.stdout.flush()
+        self._live_active = True
+
+    def clear_status(self) -> None:
+        with self._log_lock:
+            self._clear_status_unlocked()
+
+    def status(self, msg: str) -> None:
+        if not self.live_tty:
+            return
+        with self._log_lock:
+            self._status_unlocked(msg)
+
+    def progress_tick(self, msg: str, interval_seconds: float = 15.0) -> None:
+        if self.live_tty:
+            self.status(f"  ... {msg}")
+            return
+        now = self.rt.now()
+        if now - self._last_progress_hb >= interval_seconds:
+            self._last_progress_hb = now
+            self.heartbeat(msg)
+
+    def debug(self, msg: str) -> None:
+        ts = self.rt.utc_now().strftime("%H:%M:%S")
+        with self._log_lock:
+            self.log_lines.append(f"[{ts}]   [verbose] {msg}")
+            if self.verbose:
+                self._clear_status_unlocked()
+                print(f"  [verbose] {msg}", flush=True)
+
+    def log_only(self, msg: str) -> None:
+        ts = self.rt.utc_now().strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}" if msg else ""
+        with self._log_lock:
+            self.log_lines.append(line)
 
     def log(self, msg: str = "", err: bool = False) -> None:
         ts = self.rt.utc_now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}" if msg else ""
         with self._log_lock:
+            self._clear_status_unlocked()
             self.log_lines.append(line)
             stream = sys.stderr if err else sys.stdout
             print(msg, file=stream, flush=True)
+
+    def step(self, num: int, title: str, subtitle: str) -> None:
+        self.log(f"\n[{num}/5] {title}")
+        if subtitle:
+            self.log(f"  {subtitle}")
+
+    def milestone(
+        self,
+        done: int,
+        total: int,
+        tag: str,
+        msg: str,
+        *,
+        always_print: bool = False,
+    ) -> None:
+        ts = self.rt.utc_now().strftime("%H:%M:%S")
+        entry = f"[{done}/{total}] [{tag}] {msg}"
+        with self._log_lock:
+            self.log_lines.append(f"[{ts}] {entry}")
+            if self.live_tty:
+                if always_print or self.verbose or tag in ("WARN", "FAIL"):
+                    self._clear_status_unlocked()
+                    print(f"  {entry}", flush=True)
+                else:
+                    self._status_unlocked(f"  {entry}")
+            else:
+                print(f"[{ts}] {entry}", flush=True)
+
+    def heartbeat(self, msg: str) -> None:
+        ts = self.rt.utc_now().strftime("%H:%M:%S")
+        with self._log_lock:
+            self.log_lines.append(f"[{ts}]   ... {msg}")
+            if self.live_tty:
+                self._status_unlocked(f"  ... {msg}")
+            else:
+                print(f"[{ts}]   ... {msg}", flush=True)
 
     def run_aws(
         self,
@@ -602,6 +730,7 @@ class _AwsCollector:
         return False, None, last_err
 
     def prompt_confirm(self, question: str, default_no: bool = True) -> bool:
+        self.clear_status()
         suffix = "[y/N]" if default_no else "[Y/n]"
         while True:
             try:
@@ -620,6 +749,7 @@ class _AwsCollector:
         for idx, label in enumerate(items, 1):
             self.log(f"  [{idx}] {label}")
         while True:
+            self.clear_status()
             try:
                 raw = self.rt.prompt(f"Select [1-{len(items)}] (default 1): ").strip()
             except EOFError:
@@ -933,8 +1063,37 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
 
     # ── Step 1: Identity, CloudShell, Topology & ACL Discovery ─────────────────
 
+    def review_acl(self, env_ctx: Mapping[str, Any]) -> None:
+        if self.opts["skip_acl_review"] or self.opts["dry_run"]:
+            return
+        self.log("\nLeast-privilege check: verify the active AWS principal holds only required read/staging policies before writes begin.")
+        principal_type = env_ctx["principal_type"]
+        arn = env_ctx["arn"]
+        if principal_type == "iam_user":
+            uname = arn.split(":user/")[-1].split("/")[-1]
+            uok, udata, _ = self.run_aws(
+                ["iam", "list-attached-user-policies", "--user-name", uname],
+                region=BILLING_REGION,
+            )
+            if uok:
+                pols = [p.get("PolicyName") for p in udata.get("AttachedPolicies", [])]
+                self.log(f"  Attached IAM policies: {', '.join(pols) if pols else '(none)'}")
+        elif principal_type == "assumed_role":
+            rname = arn.split(":assumed-role/")[-1].split("/")[0]
+            rok, rdata, _ = self.run_aws(
+                ["iam", "list-attached-role-policies", "--role-name", rname],
+                region=BILLING_REGION,
+            )
+            if rok:
+                pols = [p.get("PolicyName") for p in rdata.get("AttachedPolicies", [])]
+                self.log(f"  Attached Role policies: {', '.join(pols) if pols else '(none)'}")
+        if self.rt.is_tty() and not self.opts["non_interactive"]:
+            if not self.prompt_confirm("Proceed with this AWS identity?", default_no=False):
+                self.log("Aborted by user at identity review.")
+                raise _ExitCode(1)
+
     def discover_identity_and_topology(self) -> Dict[str, Any]:
-        self.log("\n[1/5] Discovering AWS identity, CloudShell environment, and billing topology...")
+        self.status("  ... Checking AWS caller identity & billing topology...")
         ok, ident, err = self.run_aws(["sts", "get-caller-identity"], region=BILLING_REGION)
         if not ok:
             self.log(f"ERROR: AWS authentication check failed (sts:GetCallerIdentity): {err}", err=True)
@@ -969,30 +1128,6 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             f"(shell region={shell_region}; billing APIs pinned to {BILLING_REGION})"
         )
         self.log(f"  Disk Headroom   : $HOME free={_fmt_bytes(home_free)} | /tmp free={_fmt_bytes(tmp_free)}")
-
-        if not self.opts["skip_acl_review"] and not self.opts["dry_run"]:
-            if principal_type == "iam_user":
-                uname = arn.split(":user/")[-1].split("/")[-1]
-                uok, udata, _ = self.run_aws(
-                    ["iam", "list-attached-user-policies", "--user-name", uname],
-                    region=BILLING_REGION,
-                )
-                if uok:
-                    pols = [p.get("PolicyName") for p in udata.get("AttachedPolicies", [])]
-                    self.log(f"  Attached IAM policies: {', '.join(pols) if pols else '(none)'}")
-            elif principal_type == "assumed_role":
-                rname = arn.split(":assumed-role/")[-1].split("/")[0]
-                rok, rdata, _ = self.run_aws(
-                    ["iam", "list-attached-role-policies", "--role-name", rname],
-                    region=BILLING_REGION,
-                )
-                if rok:
-                    pols = [p.get("PolicyName") for p in rdata.get("AttachedPolicies", [])]
-                    self.log(f"  Attached Role policies: {', '.join(pols) if pols else '(none)'}")
-            if self.rt.is_tty() and not self.opts["non_interactive"]:
-                if not self.prompt_confirm("Proceed with this AWS identity?", default_no=False):
-                    self.log("Aborted by user at identity review.")
-                    raise _ExitCode(1)
 
         # Organizations check (pinned to us-east-1)
         org_id = None
@@ -1091,7 +1226,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
     # ── Step 2: Export Discovery ───────────────────────────────────────────────
 
     def discover_exports(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
-        self.log("\n[2/5] Discovering AWS CUR 2.0 (bcm-data-exports) and Legacy CUR definitions (us-east-1)...")
+        self.status("  ... Discovering AWS CUR 2.0 and Legacy CUR definitions...")
         cur2_exports: List[Dict[str, Any]] = []
         other_data_exports: List[Dict[str, Any]] = []
         legacy_curs: List[Dict[str, Any]] = []
@@ -1198,6 +1333,37 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
         self.log(f"  Legacy CUR defs : {len(legacy_curs)} found")
         return cur2_exports, legacy_curs, other_data_exports, discovery_warnings
 
+    def _count_export_available_months(self, export_cfg: Mapping[str, Any]) -> Optional[int]:
+        bucket = export_cfg.get("bucket")
+        prefix = export_cfg.get("prefix") or ""
+        name = export_cfg.get("name") or ""
+        region = export_cfg.get("region") or BILLING_REGION
+        if not bucket or not name:
+            return None
+        if export_cfg.get("kind") == "cur2":
+            meta_root = _join_s3_key(prefix, name, "metadata") + "/"
+            ok, cps, _ = self.s3_list_common_prefixes(bucket, meta_root, region)
+            if not ok:
+                return None
+            months = {
+                m.group(1)
+                for cp in cps
+                for m in (re.search(r"BILLING_PERIOD=(\d{4}-\d{2})/$", cp),)
+                if m
+            }
+            return len(months)
+        report_root = _join_s3_key(prefix, name) + "/"
+        ok, cps, _ = self.s3_list_common_prefixes(bucket, report_root, region)
+        if not ok:
+            return None
+        months = {
+            f"{m.group(1)}-{m.group(2)}"
+            for cp in cps
+            for m in (re.search(r"(\d{4})(\d{2})\d{2}-\d{8}/$", cp),)
+            if m
+        }
+        return len(months)
+
     def select_export(
         self, cur2_exports: List[Dict[str, Any]], legacy_curs: List[Dict[str, Any]]
     ) -> Optional[Dict[str, Any]]:
@@ -1227,12 +1393,26 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
         if len(candidates) == 1 or self.opts["non_interactive"] or self.opts["dry_run"] or not self.rt.is_tty():
             chosen = candidates[0]
             self.log(f"  Selected export : [{chosen['kind']}] {chosen['name']} (auto-selected)")
+            if len(candidates) > 1:
+                others = [c["name"] for c in candidates[1:]]
+                self.log(
+                    f"  [WARN] {len(others)} other CUR definition(s) skipped to avoid duplicating payer spend "
+                    f"({', '.join(others[:3])}). Pass --export-name <NAME> to select another."
+                )
             return chosen
 
-        labels = [
-            f"[{c['kind']}] {c['name']} ({c['format']}/{c['compression']}, {c['time_granularity']}, s3://{c['bucket']}/{c['prefix']})"
-            for c in candidates
-        ]
+        self.log("")
+        self.log("  One AWS CUR definition is extracted per run to avoid duplicating payer spend across overlapping exports.")
+        labels: List[str] = []
+        for idx, c in enumerate(candidates, 1):
+            res_tag = "YES" if c.get("include_resources") == "TRUE" else "NO"
+            avail_cnt = self._count_export_available_months(c)
+            mo_str = f"{avail_cnt} month(s)" if avail_cnt is not None else "? months"
+            rec_tag = " [recommended]" if idx == 1 else ""
+            labels.append(
+                f"[{c['kind']}] {c['name']} ({c['format']}/{c['compression']}, {c['time_granularity']}, "
+                f"resources={res_tag}, {mo_str}, s3://{c['bucket']}/{c['prefix']}){rec_tag}"
+            )
         idx = self.prompt_choice("Multiple AWS Billing Exports discovered. Choose one to extract:", labels)
         return candidates[idx]
 
@@ -1274,7 +1454,9 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             result["available_all_months"] = sorted(period_prefixes.keys())
             target_months = sorted(m for m in period_prefixes if m in wanted)
 
-            for ym in target_months:
+            for m_idx, ym in enumerate(target_months, 1):
+                self.progress_tick(f"Inspecting CUR 2.0 partition manifests [{m_idx}/{len(target_months)}] ({ym})...")
+                self.debug(f"Reading CUR 2.0 manifest prefix s3://{bucket}/{period_prefixes[ym]}")
                 cp = period_prefixes[ym]
                 manifest_key = f"{cp}{name}-Manifest.json"
                 mok, mbytes, merr = self.s3_get_bytes(bucket, manifest_key, region)
@@ -1357,7 +1539,9 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             result["available_all_months"] = sorted(period_prefixes.keys())
             target_months = sorted(m for m in period_prefixes if m in wanted)
 
-            for ym in target_months:
+            for m_idx, ym in enumerate(target_months, 1):
+                self.progress_tick(f"Inspecting Legacy CUR partition manifests [{m_idx}/{len(target_months)}] ({ym})...")
+                self.debug(f"Reading Legacy CUR manifest prefix s3://{bucket}/{period_prefixes[ym]}")
                 cp = period_prefixes[ym]
                 manifest_key = f"{cp}{name}-Manifest.json"
                 mok, mbytes, merr = self.s3_get_bytes(bucket, manifest_key, region)
@@ -1738,7 +1922,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             c_y, c_m = _shift_month(now.year, now.month, -13)
             clamped_start = f"{c_y:04d}-{c_m:02d}-01"
             self.log(
-                f"  WARNING: Cost Explorer Multi-Year Data not enabled ({err.splitlines()[-1][:110]}). "
+                f"  [WARN] Cost Explorer Multi-Year Data not enabled ({err.splitlines()[-1][:110]}). "
                 f"Clamping CE query to {clamped_start}..{end_date}."
             )
             limitations.append(
@@ -1823,15 +2007,93 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
 
     def run(self) -> int:
         started_at = self.rt.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
-        window = self.compute_window()
-        self.show_disclaimer_and_confirm()
+        explicit_flags = self.opts.get("explicit_flags") or set()
 
-        self.log(f"Starting {TOOL_NAME} ({TOOL_VERSION})")
+        # Early --resume URI decomposition & saved run-config preload
+        early_checkpoint: Optional[Dict[str, Any]] = None
+        resumed_checkpoint_loaded = False
+        restored_config_note = ""
+        if self.opts["resume"]:
+            r_bucket, r_prefix = _parse_s3_uri(self.opts["resume"])
+            if "/" in r_prefix:
+                base_prefix, run_id = r_prefix.rsplit("/", 1)
+            else:
+                base_prefix, run_id = "", r_prefix
+            self.opts["dest"] = f"s3://{r_bucket}/{base_prefix}" if base_prefix else f"s3://{r_bucket}"
+            self.opts["run_id"] = run_id
+            resume_uri = f"s3://{r_bucket}/{r_prefix}".rstrip("/")
+            if self.interrupt_state is not None:
+                self.interrupt_state["mode"] = "storage"
+                self.interrupt_state["resume_cmd"] = f"bash scripts/{TOOL_NAME} --resume {resume_uri}"
+            r_region, _ = self.s3_get_bucket_region(r_bucket)
+            ck_key = _join_s3_key(r_prefix, "checkpoint.json")
+            cok, cbytes, _ = self.s3_get_bytes(r_bucket, ck_key, r_region or BILLING_REGION)
+            if cok and cbytes:
+                try:
+                    loaded_cp = json.loads(cbytes.decode("utf-8"))
+                    if isinstance(loaded_cp, dict):
+                        early_checkpoint = loaded_cp
+                        resumed_checkpoint_loaded = True
+                        saved_cfg = loaded_cp.get("config")
+                        if isinstance(saved_cfg, dict):
+                            window_explicit = bool(explicit_flags & {"months", "start_month", "end_month"})
+                            if not window_explicit and saved_cfg.get("start_month") and saved_cfg.get("end_month"):
+                                self.opts["start_month"] = saved_cfg["start_month"]
+                                self.opts["end_month"] = saved_cfg["end_month"]
+                            if "include_current_month" not in explicit_flags and "include_current_month" in saved_cfg:
+                                self.opts["include_current_month"] = bool(saved_cfg["include_current_month"])
+                            if "customer_id" not in explicit_flags and saved_cfg.get("customer_id"):
+                                self.opts["customer_id"] = str(saved_cfg["customer_id"])
+                            if "export_name" not in explicit_flags and saved_cfg.get("export_name"):
+                                self.opts["export_name"] = str(saved_cfg["export_name"])
+                            if "export_kind" not in explicit_flags and saved_cfg.get("export_kind"):
+                                self.opts["export_kind"] = str(saved_cfg["export_kind"])
+                            if "regions" not in explicit_flags and isinstance(saved_cfg.get("regions"), list):
+                                self.opts["regions"] = list(saved_cfg["regions"])
+                            if "skip_regional_ri" not in explicit_flags and "skip_regional_ri" in saved_cfg:
+                                self.opts["skip_regional_ri"] = bool(saved_cfg["skip_regional_ri"])
+                            if "skip_invoice_summaries" not in explicit_flags and "skip_invoice_summaries" in saved_cfg:
+                                self.opts["skip_invoice_summaries"] = bool(saved_cfg["skip_invoice_summaries"])
+                            if "fallback_cost_explorer" not in explicit_flags and "fallback_cost_explorer" in saved_cfg:
+                                self.opts["fallback_cost_explorer"] = bool(saved_cfg["fallback_cost_explorer"])
+                            if "include_ce_commitments" not in explicit_flags and "include_ce_commitments" in saved_cfg:
+                                self.opts["include_ce_commitments"] = bool(saved_cfg["include_ce_commitments"])
+                            restored_config_note = (
+                                f"Restored saved run parameters from checkpoint.json "
+                                f"(window={self.opts['start_month'] or ''}..{self.opts['end_month'] or ''}, "
+                                f"customer={self.opts['customer_id']}, export={self.opts['export_name'] or 'auto'})."
+                            )
+                except Exception as exc:
+                    self.log(f"  [WARN] Could not parse remote checkpoint.json ({exc}); starting fresh.")
+        else:
+            run_id = self.opts["run_id"] or f"aws-{self.rt.utc_now().strftime('%Y%m%dT%H%M%SZ')}"
+
+        window = self.compute_window()
+
+        self.log("======================================================================")
+        self.log(f"  {TOOL_NAME} ({TOOL_VERSION})")
+        self.log(f"  Customer : {self.opts['customer_id']}")
+        self.log(f"  Run ID   : {run_id}")
         self.log(
-            f"Requested window: {window['start_month']} .. {window['end_month']} "
+            f"  Window   : {window['start_month']} .. {window['end_month']} "
             f"({window['months']} month(s), include_current_month={window['include_current_month']})"
         )
+        self.log(f"  Mode     : {self.opts['mode']}{' (dry-run)' if self.opts['dry_run'] else ''}")
+        self.log("======================================================================")
+        self.log("Run Plan:")
+        self.log("  [1/5]-[2/5] Read-only discovery, CUR selection, partition inspection, and pre-flight checks (zero writes)")
+        self.log("  [3/5]-[5/5] Write phase: copies CUR data and supplements to your destination, then writes manifest & handoff")
+        self.log("  Cleanup   : Zero buckets/IAM policies created; staged billing files are never auto-deleted")
+        self.log("  Interrupt : Storage mode checkpoints verified periods to checkpoint.json for safe --resume; direct mode runs in a single pass")
+        if restored_config_note:
+            self.log(f"  [OK] {restored_config_note}")
 
+        # Step 1: Discovery & Scope
+        self.step(
+            1,
+            "Discovery & Scope",
+            "Read-only: inspects your AWS identity, Organization/Billing Views topology, and available CUR definitions.",
+        )
         env_ctx = self.discover_identity_and_topology()
         cur2_exports, legacy_curs, _other_exports, _disc_warnings = self.discover_exports()
         selected_export = self.select_export(cur2_exports, legacy_curs)
@@ -1851,8 +2113,8 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
 
         # Channel Partner confirmation gate
         if env_ctx["is_channel_partner"] and not self.opts["dry_run"]:
-            self.log("\nWARNING: CHANNEL PARTNER / PRO FORMA TOPOLOGY DETECTED:")
-            self.log("  Billing Conductor / non-primary billing view exports expose pro forma rates,")
+            self.log("\n  [WARN] CHANNEL PARTNER / PRO FORMA TOPOLOGY DETECTED:")
+            self.log("  Context: Billing Conductor / non-primary billing view exports expose pro forma rates,")
             self.log("  leave bill_invoice_id blank, and disable Split Cost Allocation Data.")
             self.log("  commercial_pricing_valid will be recorded as false in manifest.json.")
             if not self.opts["allow_channel_partner"]:
@@ -1863,32 +2125,26 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                     self.log("Aborted at Channel Partner gate.", err=True)
                     return 2
 
-        # Inspect S3 partitions via *-Manifest.json (read-only O(months) pre-flight)
+        # Step 2: Pre-flight & Permissions
+        self.step(
+            2,
+            "Pre-flight & Permissions",
+            "Read-only: inspects CUR partition manifests, validates BYO S3 security or direct limits, and verifies coverage before any writes begin.",
+        )
         part_info = None
         if selected_export:
-            self.log(f"\n  Inspecting S3 partitions & manifests for [{selected_export['kind']}] {selected_export['name']}...")
+            self.log(f"  Inspecting S3 partitions & manifests for [{selected_export['kind']}] {selected_export['name']}...")
             part_info = self.inspect_export_partitions(selected_export, window)
+            self.clear_status()
             self.log(
-                f"  S3 partitions   : {len(part_info['available_all_months'])} total month(s) in bucket; "
+                f"  [OK] S3 partitions: {len(part_info['available_all_months'])} total month(s) in bucket; "
                 f"{len(part_info['selected_months'])}/{window['months']} in requested window "
                 f"({part_info['total_files']} file(s), {_fmt_bytes(part_info['total_bytes'])})"
             )
             for pe in part_info["errors"]:
-                self.log(f"  WARNING: {pe}")
+                self.log(f"  [WARN] {pe}")
         else:
-            self.log("  WARNING: No CUR 2.0 or Legacy CUR export found in this AWS account.")
-
-        # Resolve run_id & --resume coordinates
-        if self.opts["resume"]:
-            r_bucket, r_prefix = _parse_s3_uri(self.opts["resume"])
-            if "/" in r_prefix:
-                base_prefix, run_id = r_prefix.rsplit("/", 1)
-            else:
-                base_prefix, run_id = "", r_prefix
-            self.opts["dest"] = f"s3://{r_bucket}/{base_prefix}" if base_prefix else f"s3://{r_bucket}"
-            self.opts["run_id"] = run_id
-        else:
-            run_id = self.opts["run_id"] or f"aws-{self.rt.utc_now().strftime('%Y%m%dT%H%M%SZ')}"
+            self.log("  [WARN] No CUR 2.0 or Legacy CUR export found in this AWS account.")
 
         est_bytes = part_info["total_bytes"] if part_info else 0
         if (
@@ -1900,6 +2156,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
         ):
             if self.opts["mode"] == "storage" or est_bytes > DIRECT_MAX_COMPRESSED_BYTES:
                 self.log("\nStorage mode requires a Customer-owned BYO S3 destination (--dest s3://<bucket>[/prefix]).")
+                self.clear_status()
                 try:
                     ans = self.rt.prompt(
                         "Enter BYO S3 URI (or leave blank to view provisioning commands & exit): "
@@ -1915,8 +2172,9 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             effective_mode = "direct"
         else:
             effective_mode = "storage" if self.opts["dest"] else "direct"
+        if self.interrupt_state is not None:
+            self.interrupt_state["mode"] = effective_mode
 
-        self.log(f"\n[3/5] Running pre-flight checks (effective mode={effective_mode})...")
         dest_ctx = None
         preflight_errors: List[str] = []
         preflight_warnings: List[str] = []
@@ -1931,7 +2189,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                 preflight_warnings.extend(d_warns)
                 if dest_ctx:
                     self.log(
-                        f"  BYO S3 Target   : s3://{dest_ctx['bucket']}/{_join_s3_key(dest_ctx['prefix'], run_id)} "
+                        f"  [OK] BYO S3 Target: s3://{dest_ctx['bucket']}/{_join_s3_key(dest_ctx['prefix'], run_id)} "
                         f"(region={dest_ctx['region']}, sse={dest_ctx['encryption']}, "
                         f"public_blocked={dest_ctx['public_access_blocked']}, tls_deny={dest_ctx['tls_enforced']}, "
                         f"versioning={dest_ctx['versioning']})"
@@ -1943,12 +2201,13 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             parent_dir = local_out if os.path.exists(local_out) else os.path.dirname(local_out) or "."
             free_disk = self.rt.disk_free(parent_dir)
             self.log(
-                f"  Direct Target   : {local_out} (free disk={_fmt_bytes(free_disk)}, CUR bytes={_fmt_bytes(est_bytes)})"
+                f"  [OK] Direct Target: {local_out} (free disk={_fmt_bytes(free_disk)}, CUR bytes={_fmt_bytes(est_bytes)})"
             )
             if est_bytes > DIRECT_MAX_COMPRESSED_BYTES and not self.opts["force_direct"]:
                 self.log(
                     f"ERROR: Pre-flight hard gate — CUR dataset ({_fmt_bytes(est_bytes)}) exceeds conservative "
-                    f"AWS CloudShell direct threshold ({_fmt_bytes(DIRECT_MAX_COMPRESSED_BYTES)}).",
+                    f"AWS CloudShell direct threshold ({DIRECT_MAX_COMPRESSED_BYTES / (1024 ** 2):.2f} MB / "
+                    f"{_fmt_bytes(DIRECT_MAX_COMPRESSED_BYTES)}).",
                     err=True,
                 )
                 self.log(
@@ -2215,6 +2474,10 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             self.print_byo_s3_provisioning_snippet(env_ctx["account_id"])
             return 1
 
+        # Post-pre-flight Disclaimer + ACL least-privilege review (before any writes)
+        self.show_disclaimer_and_confirm()
+        self.review_acl(env_ctx)
+
         dest_run_prefix = _join_s3_key(dest_ctx["prefix"], run_id) if (effective_mode == "storage" and dest_ctx) else ""
         local_out_dir: Optional[str] = None
         if effective_mode == "direct":
@@ -2223,40 +2486,58 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             )
             os.makedirs(local_out_dir, exist_ok=True)
             dest_run_uri = local_out_dir
+        elif dest_ctx and self.interrupt_state is not None:
+            self.interrupt_state["mode"] = "storage"
+            self.interrupt_state["resume_cmd"] = f"bash scripts/{TOOL_NAME} --resume {dest_run_uri}"
 
+        checkpoint_config = {
+            "start_month": window["start_month"],
+            "end_month": window["end_month"],
+            "months": window["months"],
+            "include_current_month": window["include_current_month"],
+            "customer_id": self.opts["customer_id"],
+            "export_name": selected_export["name"] if selected_export else self.opts["export_name"],
+            "export_kind": selected_export["kind"] if selected_export else self.opts["export_kind"],
+            "regions": list(self.opts["regions"]) if self.opts["regions"] else None,
+            "skip_regional_ri": bool(self.opts["skip_regional_ri"]),
+            "skip_invoice_summaries": bool(self.opts["skip_invoice_summaries"]),
+            "fallback_cost_explorer": bool(self.opts["fallback_cost_explorer"]),
+            "include_ce_commitments": bool(self.opts["include_ce_commitments"]),
+        }
         checkpoint: Dict[str, Any] = {
             "schema_version": "2.0",
             "run_id": run_id,
             "started_at": started_at,
+            "config": dict(checkpoint_config),
             "completed_periods": {},
         }
         if self.opts["resume"] and effective_mode == "storage" and dest_ctx:
-            ck_key = _join_s3_key(dest_run_prefix, "checkpoint.json")
-            cok, cbytes, _ = self.s3_get_bytes(dest_ctx["bucket"], ck_key, dest_ctx["region"])
-            if cok and cbytes:
-                try:
-                    checkpoint = json.loads(cbytes.decode("utf-8"))
-                    self.log(
-                        f"  Resumed checkpoint.json: {len(checkpoint.get('completed_periods', {}))} "
-                        "completed period(s) will be skipped."
-                    )
-                except Exception as exc:
-                    self.log(f"  WARNING: Could not parse remote checkpoint.json ({exc}); starting fresh.")
+            if early_checkpoint is not None:
+                checkpoint = early_checkpoint
+            else:
+                ck_key = _join_s3_key(dest_run_prefix, "checkpoint.json")
+                cok, cbytes, _ = self.s3_get_bytes(dest_ctx["bucket"], ck_key, dest_ctx["region"])
+                if cok and cbytes:
+                    try:
+                        checkpoint = json.loads(cbytes.decode("utf-8"))
+                        resumed_checkpoint_loaded = True
+                    except Exception as exc:
+                        self.log(f"  [WARN] Could not parse remote checkpoint.json ({exc}); starting fresh.")
+            checkpoint.setdefault("completed_periods", {})
+            checkpoint["config"] = dict(checkpoint_config)
 
         def save_checkpoint() -> None:
+            if effective_mode != "storage" or not dest_ctx:
+                return
             checkpoint["updated_at"] = self.rt.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
             raw = json.dumps(checkpoint, indent=2).encode("utf-8")
-            if effective_mode == "storage" and dest_ctx:
-                self.s3_put_bytes(
-                    dest_ctx["bucket"],
-                    _join_s3_key(dest_run_prefix, "checkpoint.json"),
-                    raw,
-                    "application/json",
-                    dest_ctx["region"],
-                )
-            elif local_out_dir:
-                with open(os.path.join(local_out_dir, "checkpoint.json"), "wb") as f:
-                    f.write(raw)
+            self.s3_put_bytes(
+                dest_ctx["bucket"],
+                _join_s3_key(dest_run_prefix, "checkpoint.json"),
+                raw,
+                "application/json",
+                dest_ctx["region"],
+            )
 
         def write_small_artifact(rel_path: str, raw_bytes: bytes, content_type: str) -> Optional[Dict[str, Any]]:
             local_sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -2264,7 +2545,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                 key = _join_s3_key(dest_run_prefix, rel_path)
                 ok, _, err = self.s3_put_bytes(dest_ctx["bucket"], key, raw_bytes, content_type, dest_ctx["region"])
                 if not ok:
-                    self.log(f"  WARNING: Failed uploading {rel_path}: {err[:160]}", err=True)
+                    self.log(f"  [WARN] Failed uploading {rel_path}: {err[:160]}", err=True)
                     return None
             elif local_out_dir:
                 abs_p = os.path.join(local_out_dir, rel_path)
@@ -2279,8 +2560,27 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                 "checksum": {"algorithm": "sha256", "value": local_sha},
             }
 
-        # Step 4A: CUR 2.0 / Legacy CUR extraction
-        self.log("\n[4/5] Executing extraction...")
+        # Step 3: Billing & Usage Extraction (CUR 2.0 / Legacy CUR)
+        if effective_mode == "storage" and dest_ctx:
+            self.step(
+                3,
+                "Billing & Usage Extraction",
+                "Write phase: copies verified CUR monthly partitions server-side into your BYO S3 staging bucket.",
+            )
+            resume_cmd = f"bash scripts/{TOOL_NAME} --resume {dest_run_uri}"
+            self.log("  --------------------------------------------------------------------")
+            self.log("  Checkpointing (SAFE TO DISCONNECT):")
+            self.log(f"    State file : {dest_run_uri}/checkpoint.json")
+            self.log("    Rule       : Only verified periods are checkpointed; failed or interrupted periods retry automatically without duplicates.")
+            self.log(f"    Resume cmd : {resume_cmd}")
+            self.log("  --------------------------------------------------------------------")
+        else:
+            self.step(
+                3,
+                "Billing & Usage Extraction",
+                "Write phase (single-pass direct mode): downloads CUR partitions locally (no resumable checkpoint.json).",
+            )
+
         datasets: List[Dict[str, Any]] = []
         extracted_cur_months: List[str] = []
         observed_currencies = set()
@@ -2292,6 +2592,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             cur_periods_done: List[str] = []
             cur_failed_periods: List[str] = []
             last_hb = self.rt.now()
+            phase3_start = self.rt.now()
 
             fmt_lower = "parquet" if "PARQUET" in (selected_export.get("format") or "").upper() else "csv"
             raw_comp = (selected_export.get("compression") or "").lower()
@@ -2303,26 +2604,53 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                 comp_lower = "none"
             schema_profile = "aws.cur2.v1" if selected_export["kind"] == "cur2" else "aws.cur_legacy.v1"
 
-            for ym in sorted(part_info["selected_months"].keys()):
+            selected_periods = sorted(part_info["selected_months"].keys())
+            total_periods = len(selected_periods)
+            if effective_mode == "storage" and resumed_checkpoint_loaded:
+                verified_periods = sum(
+                    1
+                    for ym in selected_periods
+                    if ym in checkpoint.get("completed_periods", {}) and checkpoint["completed_periods"][ym]
+                )
+                remaining_periods = max(0, total_periods - verified_periods)
+                self.log(
+                    f"  Resume summary: {verified_periods}/{total_periods} verified (skipping), "
+                    f"0 queued (polling), {remaining_periods} remaining/failed (will run)"
+                )
+
+            for p_idx, ym in enumerate(selected_periods, 1):
                 if ym in checkpoint.get("completed_periods", {}) and checkpoint["completed_periods"][ym]:
                     cached = checkpoint["completed_periods"][ym]
-                    self.log(f"  [SKIP via checkpoint] {usage_dataset_name} period={ym} ({len(cached)} file(s))")
+                    cached_bytes = sum(f.get("bytes", 0) for f in cached)
+                    self.milestone(
+                        p_idx,
+                        total_periods,
+                        "SKIP",
+                        f"{usage_dataset_name} period={ym}: verified in checkpoint ({len(cached)} file(s), {_fmt_bytes(cached_bytes)})",
+                    )
                     cur_files_manifest.extend(cached)
-                    cur_bytes_total += sum(f.get("bytes", 0) for f in cached)
+                    cur_bytes_total += cached_bytes
                     cur_periods_done.append(ym)
                     continue
 
                 pinfo = part_info["selected_months"][ym]
                 period_entries: List[Dict[str, Any]] = []
                 period_ok = True
-                self.log(
-                    f"  Extracting {usage_dataset_name} period={ym} "
-                    f"({len(pinfo['files'])} file(s), {_fmt_bytes(sum(f['size'] for f in pinfo['files']))})..."
+                period_est_bytes = sum(f["size"] for f in pinfo["files"])
+                self.status(
+                    f"  ... Copying {usage_dataset_name} [{p_idx}/{total_periods}] period={ym} "
+                    f"({len(pinfo['files'])} file(s), {_fmt_bytes(period_est_bytes)}, elapsed {_fmt_elapsed(self.rt.now() - phase3_start)})..."
+                )
+                self.log_only(
+                    f"Starting {usage_dataset_name} period={ym} ({len(pinfo['files'])} file(s), {_fmt_bytes(period_est_bytes)})"
                 )
 
-                for fobj in pinfo["files"]:
+                for f_idx, fobj in enumerate(pinfo["files"], 1):
                     if self.rt.now() - last_hb >= HEARTBEAT_SECONDS:
-                        self.log(f"  [heartbeat] Still copying {usage_dataset_name} period={ym}...")
+                        self.heartbeat(
+                            f"[{p_idx}/{total_periods}] {usage_dataset_name} period={ym} "
+                            f"(file {f_idx}/{len(pinfo['files'])}, elapsed {_fmt_elapsed(self.rt.now() - phase3_start)})"
+                        )
                         last_hb = self.rt.now()
 
                     fname = os.path.basename(fobj["key"])
@@ -2339,7 +2667,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                             fallback_etag=fobj.get("etag") or "",
                         )
                         if not cok or csum is None:
-                            self.log(f"  ERROR: Failed server-side copy for {fobj['key']}: {cerr[:180]}", err=True)
+                            self.log(f"  [FAIL] Server-side copy failed for {fobj['key']}: {cerr[:180]}", err=True)
                             period_ok = False
                             break
                         period_entries.append(
@@ -2367,7 +2695,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                             timeout=600,
                         )
                         if not dok:
-                            self.log(f"  ERROR: Failed downloading {fobj['key']}: {derr[:180]}", err=True)
+                            self.log(f"  [FAIL] Download failed for {fobj['key']}: {derr[:180]}", err=True)
                             period_ok = False
                             break
                         fsize = os.path.getsize(local_dest)
@@ -2386,11 +2714,24 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                     write_small_artifact(m_rel, pinfo["manifest_bytes"], "application/json")
                     checkpoint.setdefault("completed_periods", {})[ym] = period_entries
                     save_checkpoint()
+                    p_bytes = sum(f.get("bytes", 0) for f in period_entries)
                     cur_files_manifest.extend(period_entries)
-                    cur_bytes_total += sum(f.get("bytes", 0) for f in period_entries)
+                    cur_bytes_total += p_bytes
                     cur_periods_done.append(ym)
+                    self.milestone(
+                        p_idx,
+                        total_periods,
+                        "OK",
+                        f"{usage_dataset_name} period={ym}: {len(period_entries)} file(s), {_fmt_bytes(p_bytes)}",
+                    )
                 else:
                     cur_failed_periods.append(ym)
+                    self.milestone(
+                        p_idx,
+                        total_periods,
+                        "FAIL",
+                        f"{usage_dataset_name} period={ym}: failed (not checkpointed; retryable via --resume)",
+                    )
 
             extracted_cur_months = sorted(cur_periods_done)
             incomplete_cur_months = sorted((part_info.get("incomplete_months") or {}).keys())
@@ -2422,12 +2763,22 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                     "files": cur_files_manifest,
                 }
             )
+            cur_tag = "OK" if ds_status == "complete" else ("SKIP" if ds_status == "no_data" else "WARN")
+            self.log(
+                f"  [{cur_tag}] {usage_dataset_name}: status={ds_status}, {len(cur_periods_done)}/{window['months']} month(s), "
+                f"{len(cur_files_manifest)} file(s), {_fmt_bytes(cur_bytes_total)}"
+            )
 
-        # Step 4B: Zero-cost Commitment Inventory (Savings Plans + parallel regional EC2/RDS RIs)
-        self.log("  Collecting zero-cost commitment inventory (Savings Plans + regional EC2/RDS RIs)...")
+        # Step 4: Commitments & Pricing Supplements
+        self.step(
+            4,
+            "Commitments & Pricing Supplements",
+            "Collects zero-cost commitment inventory (Savings Plans & regional RIs), free Invoice summaries, and optional Cost Explorer supplements.",
+        )
+        self.status("  ... Collecting zero-cost commitment inventory (Savings Plans + regional EC2/RDS RIs)...")
         ci = self.collect_commitment_inventory()
         self.log(
-            f"    Savings Plans={ci['savings_plans_count']} | EC2 RIs={ci['ec2_ri_count']} "
+            f"  [OK] commitment_inventory: Savings Plans={ci['savings_plans_count']} | EC2 RIs={ci['ec2_ri_count']} "
             f"| RDS RIs={ci['rds_ri_count']} (scanned {len(ci['regions_scanned'])} region(s))"
         )
         ci_buf = io.BytesIO()
@@ -2467,7 +2818,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             self.log(f"  Collecting zero-cost AWS legal Invoice summaries across {window['months']} month(s)...")
             inv_res = self.collect_invoice_summaries(env_ctx["account_id"], window)
             if inv_res["access_denied"]:
-                self.log("    WARNING: invoicing:ListInvoiceSummaries not permitted; omitting control_totals.")
+                self.log("  [WARN] invoicing:ListInvoiceSummaries not permitted; omitting control_totals.")
                 add_limitation(
                     "AWS_INVOICING_API_ACCESS_DENIED",
                     "info",
@@ -2529,7 +2880,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
         if want_ce_usage or want_ce_commit:
             est_min_pages = (2 if want_ce_usage else 0) + (5 if want_ce_commit else 0)
             self.log(
-                f"\n  WARNING: PAID AWS COST EXPLORER API OPT-IN: $0.01/paginated request "
+                f"\n  [WARN] PAID AWS COST EXPLORER API OPT-IN: $0.01/paginated request "
                 f"(estimated >= ${est_min_pages * CE_USD_PER_PAGE:.2f}, hard cap --ce-max-pages={self.opts['ce_max_pages']} "
                 f"= ${self.opts['ce_max_pages'] * CE_USD_PER_PAGE:.2f})."
             )
@@ -2660,7 +3011,11 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                     )
 
         # Step 5: Write manifest.json, handoff.txt, backfill_checklist.txt, export.log
-        self.log("\n[5/5] Writing manifest.json (v2), handoff.txt, backfill_checklist.txt, and export.log...")
+        self.step(
+            5,
+            "Manifest & Handoff Package",
+            "Writes unified manifest.json (v2.0), handoff instructions, and full export.log audit trail.",
+        )
         completed_at = self.rt.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
 
         actual_covered_months = extracted_cur_months
@@ -2695,7 +3050,9 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
         if not actual_covered_months and not any(d["file_count"] > 0 and d["kind"] == "usage" for d in datasets):
             overall_status = "partial" if (any(d["file_count"] > 0 for d in datasets) or any_critical) else "blocked"
 
-        artifacts = ["manifest.json", "checkpoint.json", "handoff.txt", "export.log"]
+        artifacts = ["manifest.json", "handoff.txt", "export.log"]
+        if effective_mode == "storage":
+            artifacts.insert(1, "checkpoint.json")
         need_checklist = bool(coverage_gaps or actual_missing_months or not selected_export)
         if need_checklist:
             artifacts.append("backfill_checklist.txt")
@@ -2855,12 +3212,40 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
 def main(argv: Sequence[str], runtime: Any = None) -> int:
     """Single top-level entry point for the AWS v2 collector."""
     rt = runtime if runtime is not None else _DefaultRuntime()
+    interrupt_state: Dict[str, Any] = {"collector": None, "mode": "auto", "resume_cmd": None}
     try:
         opts = _parse_args(list(argv))
-        collector = _AwsCollector(opts, rt)
+        collector = _AwsCollector(opts, rt, interrupt_state=interrupt_state)
+        interrupt_state["collector"] = collector
         return collector.run()
     except _ExitCode as exc:
         return exc.code
+    except KeyboardInterrupt:
+        col = interrupt_state.get("collector")
+        if col is not None:
+            col.clear_status()
+        print("\nInterrupted (Ctrl+C).", file=sys.stderr, flush=True)
+        if interrupt_state.get("mode") == "storage" and interrupt_state.get("resume_cmd"):
+            print(
+                "Progress up to the last verified checkpoint in checkpoint.json is preserved.",
+                file=sys.stderr,
+                flush=True,
+            )
+            print("Resume cleanly without duplicates using:", file=sys.stderr, flush=True)
+            print(f"  {interrupt_state['resume_cmd']}", file=sys.stderr, flush=True)
+        elif interrupt_state.get("mode") == "direct":
+            print(
+                "Direct mode runs in a single pass with no resumable checkpoint; re-run the command to start a fresh pass.",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                "Interrupted before extraction writes began; re-run the command when ready.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 130
 
 
 if __name__ == "__main__":

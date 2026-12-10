@@ -275,6 +275,47 @@ class CrossCollectorCliContractTest(unittest.TestCase):
                     f"{script.name}: expected exit 2 with --allow-channel-partner --strict",
                 )
 
+    def test_all_collectors_share_unified_five_step_headers_run_plan_and_clean_nontty_output(self) -> None:
+        unified_headers = (
+            "[1/5] Discovery & Scope",
+            "[2/5] Pre-flight & Permissions",
+            "[3/5] Billing & Usage Extraction",
+            "[4/5] Commitments & Pricing Supplements",
+            "[5/5] Manifest & Handoff Package",
+        )
+        for script in COLLECTOR_SCRIPTS:
+            with self.subTest(collector=script.name):
+                rt, base_argv, _read_manifest = _CHANNEL_PARTNER_FIXTURES[script.name]("contract-ux-steps")
+                rc, out, err = _invoke_main(
+                    script, base_argv + ["--allow-channel-partner"], rt
+                )
+                self.assertEqual(rc, 0, f"{script.name} failed: {err}")
+                self.assertIn("Run Plan:", out, f"{script.name} missing Run Plan banner")
+                self.assertIn("SAFE TO DISCONNECT", out, f"{script.name} missing Checkpointing callout")
+                self.assertNotIn("\r", out, f"{script.name} emitted CR in non-TTY output")
+                self.assertNotIn("\033[", out, f"{script.name} emitted ANSI escape in non-TTY output")
+                self.assertNotIn("\r", err)
+                self.assertNotIn("\033[", err)
+                positions = [out.find(h) for h in unified_headers]
+                for h, pos in zip(unified_headers, positions):
+                    self.assertGreaterEqual(pos, 0, f"{script.name} missing step header {h!r}")
+                self.assertEqual(positions, sorted(positions), f"{script.name} step headers out of order")
+
+    def test_all_collectors_catch_keyboard_interrupt_with_exit_130_and_no_traceback(self) -> None:
+        for script in COLLECTOR_SCRIPTS:
+            with self.subTest(collector=script.name):
+                def _raise_sigint(*_args, **_kwargs):
+                    raise KeyboardInterrupt()
+
+                rt = FakeRuntime(cmd_handler=_raise_sigint, http_handler=_raise_sigint, tty=False)
+                rc, out, err = _invoke_main(
+                    script,
+                    ["--months", "1", "--non-interactive", "--skip-disclaimer", "--skip-acl-review"],
+                    rt,
+                )
+                self.assertEqual(rc, 130, f"{script.name}: expected exit 130 on KeyboardInterrupt, got {rc}")
+                self.assertNotIn("Traceback", out + err)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,9 +18,10 @@ The tools are intended to be executed by the **Customer** in the **Customer**'s 
 
 `ico-tools` v2 standardizes all three **Hyperscaler** collectors on a storage-first Cloud Shell control plane:
 
-- **Server-side Parquet (Snappy) staging:** Collectors orchestrate native server-side exports directly into **Customer**-owned BYO object storage (`<dest>/<run_id>/`), keeping Cloud Shell `$HOME` usage below `50 MB` and supporting `--resume <dest>/<run_id>` via remote `checkpoint.json`.
+- **Server-side Parquet (Snappy) staging:** Collectors orchestrate native server-side exports directly into **Customer**-owned BYO object storage (`<dest>/<run_id>/`), keeping Cloud Shell `$HOME` usage below `50 MB`. Verified months/periods and run configuration parameters are persisted in remote `checkpoint.json` so `bash scripts/<tool> --resume <dest>/<run_id>` restores window, scope, and cadence automatically (explicit CLI flags override saved values).
 - **Minimal, auditable IAM footprint:** Zero bucket/container-creation code and zero automatic deletion of **Customer** billing data (`handoff.cleanup_not_performed: true`).
-- **Pre-flight-guarded direct fallback:** Small read-only environments can run `--mode direct` strictly below hard Cloud Shell ceilings (`13m` / `100 MB` Azure, `500k rows` / `400 MB` GCP, `500 MB` + `2×` free disk AWS).
+- **Pre-flight-guarded direct fallback:** Small read-only environments can run `--mode direct` strictly below hard Cloud Shell ceilings (`13m` / `100 MB` Azure, `500k rows` / `400 MB` GCP, `500 MB` + `2×` free disk AWS). Direct mode runs in a single pass and omits `checkpoint.json`.
+- **Unified 5-step interactive & non-TTY CLI UX:** All three collectors share the same `[1/5]`–`[5/5]` flow (`Discovery & Scope` → `Pre-flight & Permissions` → `Billing & Usage Extraction` → `Commitments & Pricing Supplements` → `Manifest & Handoff Package`), single-line in-place TTY progress (and clean, ANSI-free timestamped logs in non-TTY / `--non-interactive`), `--verbose` per-month/diagnostic output, and graceful `Ctrl+C` (`exit 130`) handling.
 - **Unified `manifest.json` (`schema_version: "2.0"`):** Every run emits a self-describing manifest with inline file inventories, zero-download cloud checksums, canonical `schema_profile` IDs, `coverage_gaps[]`, and `limitations[]`.
 - **Explicit Channel Partner & legal safeguards:** Detecting non-contracted/pro-forma **Channel Partner** topologies requires explicit confirmation (or `--allow-channel-partner`), stamps `commercial_pricing_valid: false`, and emits a `critical` limitation. `--non-interactive` never implicitly waives `--skip-disclaimer`.
 
@@ -154,6 +155,7 @@ bash scripts/gcp_collect.sh --resume gs://example-staging-bucket/ico-export/<run
 - `--extra-tables PROJ.DS.TBL,...` — Additional historical BigQuery billing tables stitched via `UNION ALL`.
 - `--pricing-months monthly|latest|none` — `cloud_pricing_export` snapshot cadence (default: `monthly`).
 - `--skip-compute-commitments` — Skip best-effort `gcloud compute commitments list` inventory.
+- `--verbose` — Print per-month progress and BigQuery REST diagnostic detail to the terminal (also supported by `azure_collect.sh` and `aws_collect.sh`).
 
 ---
 
