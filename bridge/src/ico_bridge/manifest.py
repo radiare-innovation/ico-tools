@@ -12,12 +12,13 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ico_bridge.errors import (
     BridgeIntegrityError,
     ChannelPartnerGateError,
     ManifestValidationError,
+    PartialManifestGateError,
     UnknownSchemaProfileError,
 )
 from ico_bridge.models import BridgeOptions, ResolvedDataset, ResolvedFile
@@ -32,6 +33,7 @@ from ico_bridge.registries import (
     VALID_DATASET_STATUSES,
     VALID_FORMATS,
     VALID_HYPERSCALERS,
+    VALID_MANIFEST_STATUSES,
 )
 
 CHANNEL_PARTNER_BANNER = (
@@ -205,6 +207,143 @@ def validate_manifest_and_gates(
         )
 
     return hyperscaler, is_channel_partner, commercial_pricing_valid
+
+
+def validate_artifact_rel_path(artifact_raw: Any, context_label: str) -> str:
+    """Validate that an auxiliary handoff.artifacts entry is a safe relative POSIX path."""
+    if not isinstance(artifact_raw, str) or not artifact_raw.strip():
+        raise ManifestValidationError(f"{context_label} must be a non-empty string.")
+    if "\\" in artifact_raw or PurePosixPath(artifact_raw).is_absolute() or Path(artifact_raw).is_absolute():
+        raise ManifestValidationError(
+            f"{context_label} must be a relative POSIX path: {artifact_raw!r}"
+        )
+    parts = artifact_raw.split("/")
+    if ".." in parts or "." in parts or any(p == "" for p in parts):
+        raise ManifestValidationError(
+            f"{context_label} contains unsafe path segments (path traversal rejected): {artifact_raw!r}"
+        )
+    return artifact_raw
+
+
+def validate_pull_manifest_gates(
+    manifest: Dict[str, Any],
+    *,
+    allow_partial: bool = False,
+    allow_channel_partner: bool = False,
+    confirm_partial: Optional[Callable[[], bool]] = None,
+    confirm_channel_partner: Optional[Callable[[], bool]] = None,
+) -> Tuple[str, str, bool, bool]:
+    """Validate manifest v2 structure plus pull hard-fail and opt-in policy gates.
+
+    Hard-fails (exit 2) on:
+    - invalid schema_version, hyperscaler, datasets[], schema_profiles, or path traversal
+    - transfer_receipt.json listed in handoff.artifacts
+    - status == 'blocked' or status == 'dry_run' (never overridable)
+    - Channel Partner / commercial_pricing_valid == False unless allow_channel_partner is True
+      or interactive TTY confirmation callback returns True
+    - status == 'partial' unless allow_partial is True or interactive TTY confirmation
+      callback returns True
+
+    Returns ``(hyperscaler, manifest_status, is_channel_partner, commercial_pricing_valid)``.
+    """
+    if not isinstance(manifest, dict):
+        raise ManifestValidationError("Manifest root must be a JSON object.")
+
+    manifest_status = manifest.get("status")
+    if not isinstance(manifest_status, str) or manifest_status not in VALID_MANIFEST_STATUSES:
+        raise ManifestValidationError(
+            f"Unsupported or missing manifest status {manifest_status!r}; "
+            f"expected one of {sorted(VALID_MANIFEST_STATUSES)}."
+        )
+    if manifest_status in ("blocked", "dry_run"):
+        raise ManifestValidationError(
+            f"Refusing to pull run with manifest status {manifest_status!r}."
+        )
+
+    # Validate all structural rules BEFORE prompting for any interactive confirmation gates.
+    hyperscaler, is_channel_partner, commercial_pricing_valid = validate_manifest_and_gates(
+        manifest,
+        BridgeOptions(allow_channel_partner=True),
+    )
+
+    tool = manifest.get("tool")
+    if isinstance(tool, dict):
+        if tool.get("dry_run") is True:
+            raise ManifestValidationError(
+                "Refusing to pull run with manifest.tool.dry_run=true."
+            )
+        run_id_raw = tool.get("run_id")
+        if run_id_raw is not None:
+            if (
+                not isinstance(run_id_raw, str)
+                or not run_id_raw.strip()
+                or "/" in run_id_raw
+                or "\\" in run_id_raw
+                or ".." in run_id_raw
+                or run_id_raw in (".", "..")
+            ):
+                raise ManifestValidationError(
+                    f"Manifest tool.run_id contains unsafe path characters: {run_id_raw!r}"
+                )
+
+    for ds_idx, ds in enumerate(manifest.get("datasets", [])):
+        for f_idx, f_entry in enumerate(ds.get("files", [])):
+            expected_bytes = f_entry.get("bytes")
+            if expected_bytes is not None:
+                if (
+                    not isinstance(expected_bytes, int)
+                    or isinstance(expected_bytes, bool)
+                    or expected_bytes < 0
+                ):
+                    raise ManifestValidationError(
+                        f"datasets[{ds_idx}].files[{f_idx}].bytes must be a non-negative integer."
+                    )
+            checksum = f_entry.get("checksum")
+            if checksum is not None:
+                if not isinstance(checksum, dict):
+                    raise ManifestValidationError(
+                        f"datasets[{ds_idx}].files[{f_idx}].checksum must be an object or null."
+                    )
+                algo = checksum.get("algorithm")
+                if algo is not None and algo not in VALID_CHECKSUM_ALGORITHMS:
+                    raise ManifestValidationError(
+                        f"datasets[{ds_idx}].files[{f_idx}] has invalid checksum algorithm {algo!r}."
+                    )
+
+    handoff = manifest.get("handoff")
+    if handoff is not None:
+        if not isinstance(handoff, dict):
+            raise ManifestValidationError("Manifest 'handoff' must be an object.")
+        artifacts = handoff.get("artifacts")
+        if artifacts is not None:
+            if not isinstance(artifacts, list):
+                raise ManifestValidationError("Manifest 'handoff.artifacts' must be a list.")
+            for a_idx, artifact in enumerate(artifacts):
+                validated_art = validate_artifact_rel_path(artifact, f"handoff.artifacts[{a_idx}]")
+                if validated_art == "transfer_receipt.json":
+                    raise ManifestValidationError(
+                        "handoff.artifacts must not list 'transfer_receipt.json' "
+                        "(transfer_receipt.json is written strictly last by the transfer tool)."
+                    )
+
+    if (not commercial_pricing_valid or is_channel_partner) and not allow_channel_partner:
+        if confirm_channel_partner is None or not confirm_channel_partner():
+            raise ChannelPartnerGateError(
+                "Refusing to pull a Channel Partner / non-contracted pricing manifest "
+                "(scope.commercial_pricing_valid is false or scope.is_channel_partner is true). "
+                "Re-run with --allow-channel-partner (or confirm interactively in a TTY) "
+                "to acknowledge retail/pro-forma pricing."
+            )
+
+    if manifest_status == "partial" and not allow_partial:
+        if confirm_partial is None or not confirm_partial():
+            raise PartialManifestGateError(
+                "Refusing to pull a partial extraction run (manifest.status is 'partial'). "
+                "Re-run with --allow-partial (or confirm interactively in a TTY) "
+                "to explicitly acknowledge partial coverage."
+            )
+
+    return hyperscaler, manifest_status, is_channel_partner, commercial_pricing_valid
 
 
 def resolve_and_verify_datasets(

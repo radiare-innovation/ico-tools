@@ -32,6 +32,8 @@ Do not submit any of the following in issues, pull requests, commits, discussion
 
 Scripts should request the minimum permissions required for the extraction scenario. Contributors should document required permissions in the relevant script README or usage notes.
 
+For post-extraction data transfer (`scripts/ico_push.sh` and `ico-bridge pull`), see [TRANSFER.md](TRANSFER.md) for zero-static-key grant/revocation rules, approved SAS input channels (raw `?sig=` on CLI is refused with exit `2`), and credential redaction invariants.
+
 ## Dependency security
 
 When adding or updating dependencies:

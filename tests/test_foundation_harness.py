@@ -18,6 +18,7 @@ from tests.harness import (
     SCHEMA_PROFILES,
     SCHEMA_PROFILES_BY_HYPERSCALER,
     CmdResult,
+    CmdStream,
     FakeRuntime,
     HttpResponse,
     assert_valid_manifest_v2,
@@ -141,6 +142,49 @@ class FakeRuntimeTest(unittest.TestCase):
         self.assertEqual(rt.getenv("AZURE_HTTP_USER_AGENT"), "cloud-shell/1.0")
         self.assertEqual(rt.getenv("MISSING", "fallback"), "fallback")
         self.assertEqual(rt.disk_free("/home/user"), 512 * 1024 * 1024)
+
+    def test_secret_prompt_records_message_without_storing_secret(self) -> None:
+        secret = "https://examplestorage.blob.core.windows.net/landing?sv=2020-10-02&sig=syntheticSecret1"
+        rt = FakeRuntime(tty=True, secret_prompt_responses=[secret])
+        value = rt.prompt_secret("Target SAS URL: ")
+        self.assertEqual(value, secret)
+        self.assertEqual(rt.secret_prompts, ["Target SAS URL: "])
+        self.assertNotIn("syntheticSecret1", " ".join(rt.secret_prompts))
+        with self.assertRaises(EOFError):
+            rt.prompt_secret("Again: ")
+
+    def test_stream_cmd_yields_binary_chunks_and_reports_exit_status(self) -> None:
+        rt = FakeRuntime(
+            stream_cmd_responses=[
+                CmdStream([b"hello ", b"world"], returncode=0, stderr=""),
+                CmdStream([b"partial"], returncode=1, stderr="stream interrupted"),
+            ]
+        )
+        with rt.stream_cmd(["aws", "s3", "cp", "s3://bucket/key", "-"], chunk_size=6) as stream:
+            chunks = list(stream)
+        self.assertEqual(chunks, [b"hello ", b"world"])
+        self.assertEqual(stream.returncode, 0)
+        self.assertEqual(stream.stderr, "")
+        self.assertEqual(len(rt.stream_cmd_calls), 1)
+        self.assertEqual(rt.stream_cmd_calls[0].chunk_size, 6)
+
+        with rt.stream_cmd(["gcloud", "storage", "cat", "gs://bucket/key"]) as err_stream:
+            err_chunks = list(err_stream)
+        self.assertEqual(err_chunks, [b"partial"])
+        self.assertEqual(err_stream.returncode, 1)
+        self.assertEqual(err_stream.stderr, "stream interrupted")
+
+    def test_stream_cmd_dispatches_handler_and_read_stdin(self) -> None:
+        rt = FakeRuntime(
+            stream_cmd_handler=lambda cmd, **kw: CmdStream(
+                [b"abc", b"def"], returncode=0, stderr=""
+            ),
+            stdin_text="https://examplestorage.blob.core.windows.net/landing?sig=syntheticStdin\n",
+        )
+        with rt.stream_cmd(["az", "storage", "blob", "download"]) as stream:
+            self.assertEqual(b"".join(stream), b"abcdef")
+        self.assertEqual(stream.returncode, 0)
+        self.assertIn("syntheticStdin", rt.read_stdin())
 
 
 def _sample_valid_manifest():

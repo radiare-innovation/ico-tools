@@ -16,7 +16,10 @@ from ico_bridge.errors import (
     BridgeUsageError,
     ChannelPartnerGateError,
     ManifestValidationError,
+    PartialManifestGateError,
+    PullTransferError,
     ReconciliationError,
+    ServerSideRequiredError,
     UnknownSchemaProfileError,
     UnsupportedHyperscalerError,
 )
@@ -30,6 +33,7 @@ from ico_bridge.models import (
     ResolvedFile,
     TieOutCheck,
 )
+from ico_bridge.pull import PullOptions, PullResult, run_pull
 from ico_bridge.registries import (
     MANIFEST_SCHEMA_VERSION,
     SCHEMA_PROFILES,
@@ -49,7 +53,12 @@ __all__ = [
     "MANIFEST_SCHEMA_VERSION",
     "ManifestValidationError",
     "OutputArtifact",
+    "PartialManifestGateError",
+    "PullOptions",
+    "PullResult",
+    "PullTransferError",
     "ReconciliationError",
+    "ServerSideRequiredError",
     "ResolvedDataset",
     "ResolvedFile",
     "SCHEMA_PROFILES",
@@ -59,4 +68,5 @@ __all__ = [
     "UnsupportedHyperscalerError",
     "load_mapping_spec",
     "run_bridge",
+    "run_pull",
 ]

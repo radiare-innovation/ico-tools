@@ -30,6 +30,8 @@ pip install -e "./bridge[dev]"
 
 ## Usage
 
+### Reconcile a Local Run (`ico-bridge`)
+
 ```bash
 ico-bridge \
   --manifest /path/to/run/manifest.json \
@@ -38,3 +40,25 @@ ico-bridge \
   [--allow-channel-partner] \
   [--memory-limit 1536MB]
 ```
+
+### Pull a Verified Run (`ico-bridge pull`)
+
+Pull a verified `ico-tools` v2 run from temporary read-only **AWS S3** (cross-account IAM Role + `sts:ExternalId`), **GCP GCS** (SA impersonation or ADC), or **Azure Blob** (User Delegation SAS via `--source-sas-file` or `ICO_SOURCE_SAS_URL`) either to local disk (`--dest-dir`) or directly into **Intellibold**'s **ADLS Gen2** landing zone (`--target-sas-file` / `ICO_TARGET_SAS_URL`), emitting `transfer_receipt.json` (`schema_version: "1.0"`) strictly last:
+
+```bash
+# Pull to local directory for immediate reconciliation
+ico-bridge pull \
+  --source "s3://<YOUR-BUCKET>/ico-exports/<run_id>" \
+  --aws-role-arn "arn:aws:iam::123456789012:role/ico-pull-<run_id>" \
+  --aws-external-id "<ENGAGEMENT_EXTERNAL_ID>" \
+  --dest-dir ./pulled-run
+
+# Pull directly into ADLS Gen2 landing zone (server-side Put Block From URL + streaming fallback)
+ico-bridge pull \
+  --source "gs://<YOUR-BUCKET>/ico-export/<run_id>" \
+  --gcp-impersonate-service-account "<INTELLIBOLD_PULL_SA>" \
+  --target-sas-file /path/to/intellibold_target_sas.txt \
+  --receipt-out ./transfer_receipt.json
+```
+
+Raw SAS signatures (`?sig=`) on the command line are refused with exit code `2`. See [../TRANSFER.md](../TRANSFER.md) for full `ico-bridge pull` flags, zero-static-key grant/revocation templates, and the `transfer_receipt.json` (`schema_version: "1.0"`) contract.
