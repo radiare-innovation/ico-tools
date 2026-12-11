@@ -81,7 +81,7 @@ Before any transfer begins, both `scripts/ico_push.sh` and `ico-bridge pull` val
 | `--target-sas-file <PATH\|->` | `ICO_TARGET_SAS_URL` / TTY | File containing target ADLS Gen2 SAS URL, or `-` for stdin |
 | `--source-sas-file <PATH\|->` | `ICO_SOURCE_SAS_URL` / CLI / TTY | File containing read-only Azure Blob source SAS URL/token, or `-` for stdin |
 | `--dry-run` | `false` | Validate manifest, policy gates, source files, and target connectivity without uploading data or writing `transfer_receipt.json` |
-| `--require-server-side` | `false` | Hard-fail (`exit 2`) if server-side `Put Block From URL` is unavailable or blocked instead of falling back to streaming `Put Block` |
+| `--require-server-side` | `false` | Hard-fail (`exit 2`) if server-side `Put Block From URL` is unavailable, blocked, or cannot verify a declared `sha256` checksum via source metadata (note: runs containing small collector-uploaded `sha256` supplements without `sha256_full_object` metadata naturally use default `mixed` mode—server-side copy for bulk exports plus streaming SHA-256 for those supplements) |
 | `--allow-partial` | `false` | Allow transferring a run with `manifest.status == "partial"` |
 | `--allow-channel-partner` | `false` | Allow transferring a run with `commercial_pricing_valid: false` |
 | `--non-interactive` | `false` | Disable interactive prompts; fail fast (`exit 2`) when confirmation or input is required |

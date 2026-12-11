@@ -337,10 +337,92 @@ class RepoContractsTest(unittest.TestCase):
     def test_readme_documents_v1_fallback_tag_and_v2_storage_first(self) -> None:
         text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("v1.0.0", text)
-        self.assertIn("LIMITATIONS.md", text)
-        self.assertIn("MANIFEST_SCHEMA.md", text)
-        self.assertIn("TRANSFER.md", text)
-        self.assertIn("TESTING.md", text)
+        for required in (
+            "docs/aws.md",
+            "docs/azure.md",
+            "docs/gcp.md",
+            "LIMITATIONS.md",
+            "MANIFEST_SCHEMA.md",
+            "TRANSFER.md",
+            "TESTING.md",
+            "bridge/README.md",
+        ):
+            self.assertIn(required, text, f"README.md must link to {required!r}")
+
+    def test_markdown_internal_links_and_anchors_resolve(self) -> None:
+        docs = [
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "docs" / "aws.md",
+            REPO_ROOT / "docs" / "azure.md",
+            REPO_ROOT / "docs" / "gcp.md",
+            REPO_ROOT / "TRANSFER.md",
+            REPO_ROOT / "bridge" / "README.md",
+            REPO_ROOT / "TESTING.md",
+            REPO_ROOT / "SECURITY.md",
+            REPO_ROOT / "MANIFEST_SCHEMA.md",
+        ]
+        heading_re = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+        link_re = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+
+        def _github_anchor(heading_text: str) -> str:
+            cleaned = re.sub(r"`([^`]*)`", r"\1", heading_text)
+            cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+            cleaned = cleaned.strip().lower()
+            cleaned = re.sub(r"[^\w\s-]", "", cleaned)
+            return re.sub(r"\s+", "-", cleaned)
+
+        def _anchors_for(md_path: Path) -> set:
+            anchors: set = set()
+            seen: Dict[str, int] = {}
+            in_fence = False
+            for line in md_path.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
+                m = heading_re.match(line)
+                if not m:
+                    continue
+                base = _github_anchor(m.group(1))
+                count = seen.get(base, 0)
+                seen[base] = count + 1
+                anchors.add(base if count == 0 else f"{base}-{count}")
+            return anchors
+
+        anchor_cache: Dict[Path, set] = {}
+        broken: List[str] = []
+        for doc in docs:
+            self.assertTrue(doc.is_file(), f"Expected documentation file: {doc}")
+            in_fence = False
+            for lineno, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
+                if line.strip().startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
+                for match in link_re.finditer(line):
+                    raw_target = match.group(1).strip()
+                    if (
+                        not raw_target
+                        or raw_target.startswith(("http://", "https://", "mailto:"))
+                        or raw_target.startswith("../../releases/")
+                    ):
+                        continue
+                    rel_part, _, frag = raw_target.partition("#")
+                    target_path = (doc.parent / rel_part).resolve() if rel_part else doc.resolve()
+                    if not target_path.exists():
+                        broken.append(f"{doc.relative_to(REPO_ROOT)}:{lineno}: missing target {raw_target!r}")
+                        continue
+                    if frag and target_path.is_file() and target_path.suffix == ".md":
+                        if target_path not in anchor_cache:
+                            anchor_cache[target_path] = _anchors_for(target_path)
+                        if frag not in anchor_cache[target_path]:
+                            broken.append(
+                                f"{doc.relative_to(REPO_ROOT)}:{lineno}: missing anchor #{frag} in "
+                                f"{target_path.relative_to(REPO_ROOT)}"
+                            )
+        self.assertEqual(broken, [], "Broken internal documentation links:\n- " + "\n- ".join(broken))
 
     def test_transfer_doc_and_navigation_cross_links(self) -> None:
         transfer_path = REPO_ROOT / "TRANSFER.md"
