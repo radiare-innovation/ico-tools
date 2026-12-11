@@ -260,6 +260,26 @@ def validate_pull_manifest_gates(
         BridgeOptions(allow_channel_partner=allow_channel_partner),
     )
 
+    tool = manifest.get("tool")
+    if isinstance(tool, dict):
+        if tool.get("dry_run") is True:
+            raise ManifestValidationError(
+                "Refusing to pull run with manifest.tool.dry_run=true."
+            )
+        run_id_raw = tool.get("run_id")
+        if run_id_raw is not None:
+            if (
+                not isinstance(run_id_raw, str)
+                or not run_id_raw.strip()
+                or "/" in run_id_raw
+                or "\\" in run_id_raw
+                or ".." in run_id_raw
+                or run_id_raw in (".", "..")
+            ):
+                raise ManifestValidationError(
+                    f"Manifest tool.run_id contains unsafe path characters: {run_id_raw!r}"
+                )
+
     for ds_idx, ds in enumerate(manifest.get("datasets", [])):
         for f_idx, f_entry in enumerate(ds.get("files", [])):
             expected_bytes = f_entry.get("bytes")

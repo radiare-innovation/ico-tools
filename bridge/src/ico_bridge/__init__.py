@@ -19,6 +19,7 @@ from ico_bridge.errors import (
     PartialManifestGateError,
     PullTransferError,
     ReconciliationError,
+    ServerSideRequiredError,
     UnknownSchemaProfileError,
     UnsupportedHyperscalerError,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "PullResult",
     "PullTransferError",
     "ReconciliationError",
+    "ServerSideRequiredError",
     "ResolvedDataset",
     "ResolvedFile",
     "SCHEMA_PROFILES",
