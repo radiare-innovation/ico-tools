@@ -1018,9 +1018,9 @@ class IcoPushResumeFallbackDryRunAndSmokeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             for uri in (
-                "s3://example-bucket/run-1",
                 "gs://example-bucket/run-1",
-                "https://examplestorage.blob.core.windows.net/landing/run-1",
+                "http://examplestorage.blob.core.windows.net/landing/run-1",
+                "https://example.com/not-azure-blob/run-1",
             ):
                 with self.subTest(source=uri):
                     rt = FakeRuntime(env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS})
