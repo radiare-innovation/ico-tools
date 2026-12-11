@@ -8,17 +8,23 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import json
+import re
 import struct
 import subprocess
 import sys
-import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python <3.11 fallback
+    tomllib = None  # type: ignore[assignment]
 
 import pytest
 
@@ -1226,6 +1232,203 @@ def test_pulled_azure_and_aws_runs_feed_directly_into_existing_bridge_reconcilia
     assert aws_summary["dataset_actions"]["cur2"] == "validated_cur_parquet"
 
 
+def _read_pyproject_dependencies(pyproject_path: Path) -> List[str]:
+    text = pyproject_path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        return list(tomllib.loads(text)["project"]["dependencies"])
+    section_match = re.search(r"(?ms)^\[project\]\s*(.*?)(?=^\[|\Z)", text)
+    assert section_match is not None, "Missing [project] section in pyproject.toml"
+    deps_match = re.search(r"(?ms)^dependencies\s*=\s*(\[.*?\])", section_match.group(1))
+    assert deps_match is not None, "Missing dependencies array in [project]"
+    return list(ast.literal_eval(deps_match.group(1)))
+
+
+def test_pull_missing_manifest_exits_2_across_clouds_and_auth_errors_exit_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Azure Blob 404 / BlobNotFound -> exit 2
+    base_url = "https://examplestorage.blob.core.windows.net/billing/run-missing-001"
+    secret_sig = "MissingManifestSecretSig123"
+    sas_url = f"{base_url}?sv=2022-11-02&sp=rl&sig={secret_sig}"
+    az_dest = tmp_path / "az_missing"
+    rc_az_404 = cli_main(
+        ["pull", "--dest-dir", str(az_dest)],
+        runtime=FakePullRuntime(
+            http_handler=lambda _call: FakeHttpResponse(
+                status=404,
+                body=b"<Error><Code>BlobNotFound</Code><Message>The specified blob does not exist.</Message></Error>",
+            ),
+            env={"ICO_SOURCE_SAS_URL": sas_url},
+        ),
+    )
+    az_404_io = capsys.readouterr()
+    assert rc_az_404 == 2
+    assert secret_sig not in (az_404_io.out + az_404_io.err)
+    assert not (az_dest / "transfer_receipt.json").exists()
+
+    # 2. AWS S3 NoSuchKey -> exit 2
+    aws_dest = tmp_path / "aws_missing"
+    rc_aws_missing = cli_main(
+        [
+            "pull",
+            "--source",
+            "s3://example-byo-bucket/staging/run-missing-001",
+            "--dest-dir",
+            str(aws_dest),
+            "--aws-role-arn",
+            SYNTH_AWS_ROLE_ARN,
+            "--aws-external-id",
+            SYNTH_EXTERNAL_ID,
+        ],
+        runtime=FakePullRuntime(
+            cmd_handler=_aws_cmd_handler_for_objects(
+                {}, prefix="s3://example-byo-bucket/staging/run-missing-001/"
+            )
+        ),
+    )
+    _ = capsys.readouterr()
+    assert rc_aws_missing == 2
+    assert not (aws_dest / "transfer_receipt.json").exists()
+
+    # 3. GCP GCS not-found / matched no objects -> exit 2
+    gcp_dest = tmp_path / "gcp_missing"
+    rc_gcp_missing = cli_main(
+        [
+            "pull",
+            "--source",
+            "gs://example-byo-bucket/staging/run-missing-001",
+            "--dest-dir",
+            str(gcp_dest),
+            "--gcp-impersonate-service-account",
+            SYNTH_GCP_SA,
+        ],
+        runtime=FakePullRuntime(
+            cmd_handler=lambda _call: FakeCmdResult(
+                returncode=1,
+                stderr=(
+                    "ERROR: (gcloud.storage.cp) The following URLs matched no objects or files:\n"
+                    "gs://example-byo-bucket/staging/run-missing-001/manifest.json\n"
+                ),
+            )
+        ),
+    )
+    _ = capsys.readouterr()
+    assert rc_gcp_missing == 2
+    assert not (gcp_dest / "transfer_receipt.json").exists()
+
+    # 4. Invalid JSON in remote manifest.json -> exit 2
+    invalid_dest = tmp_path / "az_invalid_json"
+    rc_invalid_json = cli_main(
+        ["pull", "--dest-dir", str(invalid_dest)],
+        runtime=FakePullRuntime(
+            http_handler=lambda _call: FakeHttpResponse(status=200, body=b"{not-valid-json"),
+            env={"ICO_SOURCE_SAS_URL": sas_url},
+        ),
+    )
+    invalid_err = capsys.readouterr().err
+    assert rc_invalid_json == 2
+    assert "invalid json" in invalid_err.lower()
+    assert not (invalid_dest / "transfer_receipt.json").exists()
+
+    # 5. Auth / 403 failures still exit 1 (Azure 403, AWS 403, AWS STS failure, GCP 403)
+    az_403_dest = tmp_path / "az_403"
+    rc_az_403 = cli_main(
+        ["pull", "--dest-dir", str(az_403_dest)],
+        runtime=FakePullRuntime(
+            http_handler=lambda _call: FakeHttpResponse(
+                status=403,
+                body=b"<Error><Code>AuthorizationFailure</Code></Error>",
+            ),
+            env={"ICO_SOURCE_SAS_URL": sas_url},
+        ),
+    )
+    az_403_io = capsys.readouterr()
+    assert rc_az_403 == 1
+    assert secret_sig not in (az_403_io.out + az_403_io.err)
+    assert not (az_403_dest / "transfer_receipt.json").exists()
+
+    aws_403_dest = tmp_path / "aws_403"
+    def handle_aws_403(call: FakeCmdCall) -> FakeCmdResult:
+        if call.cmd[:3] == ["aws", "sts", "assume-role"]:
+            return FakeCmdResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "Credentials": {
+                            "AccessKeyId": "SYNTH" + "ACCESSKEY000009",
+                            "SecretAccessKey": "synth-secret-key-0009",
+                            "SessionToken": "synth-session-token-0009",
+                        }
+                    }
+                ),
+            )
+        return FakeCmdResult(
+            returncode=1,
+            stderr="fatal error: An error occurred (403) when calling the HeadObject operation: Forbidden",
+        )
+
+    rc_aws_403 = cli_main(
+        [
+            "pull",
+            "--source",
+            "s3://example-byo-bucket/staging/run-forbidden-001",
+            "--dest-dir",
+            str(aws_403_dest),
+            "--aws-role-arn",
+            SYNTH_AWS_ROLE_ARN,
+            "--aws-external-id",
+            SYNTH_EXTERNAL_ID,
+        ],
+        runtime=FakePullRuntime(cmd_handler=handle_aws_403),
+    )
+    _ = capsys.readouterr()
+    assert rc_aws_403 == 1
+
+    aws_sts_dest = tmp_path / "aws_sts_fail"
+    rc_aws_sts = cli_main(
+        [
+            "pull",
+            "--source",
+            "s3://example-byo-bucket/staging/run-sts-fail-001",
+            "--dest-dir",
+            str(aws_sts_dest),
+            "--aws-role-arn",
+            SYNTH_AWS_ROLE_ARN,
+            "--aws-external-id",
+            SYNTH_EXTERNAL_ID,
+        ],
+        runtime=FakePullRuntime(
+            cmd_handler=lambda _call: FakeCmdResult(
+                returncode=254,
+                stderr="An error occurred (AccessDenied) when calling the AssumeRole operation: Role does not exist",
+            )
+        ),
+    )
+    _ = capsys.readouterr()
+    assert rc_aws_sts == 1
+
+    gcp_403_dest = tmp_path / "gcp_403"
+    rc_gcp_403 = cli_main(
+        [
+            "pull",
+            "--source",
+            "gs://example-byo-bucket/staging/run-forbidden-001",
+            "--dest-dir",
+            str(gcp_403_dest),
+            "--gcp-impersonate-service-account",
+            SYNTH_GCP_SA,
+        ],
+        runtime=FakePullRuntime(
+            cmd_handler=lambda _call: FakeCmdResult(
+                returncode=1,
+                stderr="ERROR: (gcloud.storage.cp) HTTPError 403: Caller does not have storage.objects.get access.",
+            )
+        ),
+    )
+    _ = capsys.readouterr()
+    assert rc_gcp_403 == 1
+
+
 def test_pull_subprocess_cli_help_sig_refusal_and_zero_new_pip_dependencies(
     tmp_path: Path,
 ) -> None:
@@ -1273,5 +1476,4 @@ def test_pull_subprocess_cli_help_sig_refusal_and_zero_new_pip_dependencies(
 
     # Zero new runtime pip dependencies in bridge/pyproject.toml (DuckDB only).
     pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
-    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    assert pyproject["project"]["dependencies"] == ["duckdb>=1.1.0"]
+    assert _read_pyproject_dependencies(pyproject_path) == ["duckdb>=1.1.0"]

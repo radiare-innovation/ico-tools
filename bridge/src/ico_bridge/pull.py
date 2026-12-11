@@ -24,6 +24,7 @@ from ico_bridge.errors import (
     BridgeIntegrityError,
     BridgeUsageError,
     ManifestValidationError,
+    PullTransferError,
 )
 from ico_bridge.manifest import validate_pull_manifest_gates
 from ico_bridge.pull_runtime import DefaultPullRuntime, runtime_getenv, runtime_utc_now
@@ -39,6 +40,10 @@ TRANSFER_RECEIPT_SCHEMA_VERSION = "1.0"
 _HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming chunks
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HTTP_404_RE = re.compile(
+    r"(?:\bhttp(?:error)?\s+404\b|\(\s*404\s*\)|\bstatus(?:\s+code)?\s*[:=]?\s*404\b|\b404\s+not\s+found\b|\b404\s*[:\-])",
+    re.IGNORECASE,
+)
 _NON_COMPARABLE_SENTINELS = frozenset({"", "unavailable", "unknown", "none"})
 
 
@@ -304,6 +309,33 @@ def _resolve_pull_source(options: PullOptions, runtime: Any) -> PullSource:
     )
 
 
+def _is_manifest_not_found_error(exc: PullTransferError, cloud: str) -> bool:
+    """Classify remote not-found errors when fetching manifest.json without catching auth/network errors."""
+    msg = str(exc)
+    msg_lower = msg.lower()
+    if "sts assume-role" in msg_lower:
+        return False
+
+    cloud_lower = (cloud or "").strip().lower()
+    if cloud_lower == "azure":
+        return "blobnotfound" in msg_lower or _HTTP_404_RE.search(msg) is not None
+    if cloud_lower == "aws":
+        return (
+            "nosuchkey" in msg_lower
+            or "does not exist" in msg_lower
+            or _HTTP_404_RE.search(msg) is not None
+        )
+    if cloud_lower == "gcp":
+        return (
+            "matched no objects" in msg_lower
+            or "not found" in msg_lower
+            or "notfound" in msg_lower
+            or "no such object" in msg_lower
+            or _HTTP_404_RE.search(msg) is not None
+        )
+    return _HTTP_404_RE.search(msg) is not None or "not found" in msg_lower
+
+
 def _iso_utc(dt: Any) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -319,7 +351,14 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
     started_at = _iso_utc(runtime_utc_now(rt))
 
     # Phase 0: Fetch and validate manifest.json BEFORE creating or downloading any dataset files.
-    manifest_bytes = source.read_bytes("manifest.json")
+    try:
+        manifest_bytes = source.read_bytes("manifest.json")
+    except PullTransferError as exc:
+        if _is_manifest_not_found_error(exc, source.cloud):
+            raise ManifestValidationError(
+                f"Remote manifest.json not found at {source.redacted_source_uri}: {exc}"
+            ) from exc
+        raise
     try:
         manifest = json.loads(manifest_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
