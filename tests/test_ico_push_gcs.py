@@ -182,6 +182,7 @@ class FakeGcsTransferWorld:
         self.target_staged_blocks: Dict[str, Dict[str, bytes]] = {}
         self.target_blobs: Dict[str, bytes] = {}
         self.target_blob_md5: Dict[str, Optional[str]] = {}
+        self.target_blob_metadata: Dict[str, Dict[str, str]] = {}
         self.target_commit_order: List[str] = []
         self.target_operations: List[Tuple[str, str, Optional[str], Optional[str]]] = []
         self.copy_source_ranges: List[Tuple[str, str]] = []
@@ -271,6 +272,8 @@ class FakeGcsTransferWorld:
             md5_val = self.target_blob_md5.get(rel_path)
             if md5_val is not None and not self.omit_target_head_md5:
                 resp_hdrs["Content-MD5"] = md5_val
+            for mk, mv in self.target_blob_metadata.get(rel_path, {}).items():
+                resp_hdrs[f"x-ms-meta-{mk}"] = mv
             return HttpResponse(200, b"", resp_hdrs)
 
         if method == "PUT" and comp == "block":
@@ -307,6 +310,11 @@ class FakeGcsTransferWorld:
             blob_md5 = hdrs.get("x-ms-blob-content-md5") or _b64_md5(assembled)
             self.target_blobs[rel_path] = assembled
             self.target_blob_md5[rel_path] = blob_md5
+            self.target_blob_metadata[rel_path] = {
+                k[len("x-ms-meta-") :]: v
+                for k, v in hdrs.items()
+                if k.startswith("x-ms-meta-")
+            }
             self.target_commit_order.append(rel_path)
             return HttpResponse(201, b"", {"Content-MD5": blob_md5})
 
@@ -316,6 +324,11 @@ class FakeGcsTransferWorld:
             blob_md5 = hdrs.get("content-md5") or _b64_md5(data)
             self.target_blobs[rel_path] = data
             self.target_blob_md5[rel_path] = blob_md5
+            self.target_blob_metadata[rel_path] = {
+                k[len("x-ms-meta-") :]: v
+                for k, v in hdrs.items()
+                if k.startswith("x-ms-meta-")
+            }
             self.target_commit_order.append(rel_path)
             return HttpResponse(201, b"", {"Content-MD5": blob_md5})
 
@@ -431,15 +444,15 @@ class IcoPushGcsTest(unittest.TestCase):
             )
             self.assertEqual(rc, 0, f"stderr={stderr}")
 
-            # Keyless sign-url with --impersonate-service-account was invoked (zero JSON keys)
+            # Keyless sign-url with --impersonate-service-account was invoked for dataset file (zero JSON keys)
             sign_cmds = [c.cmd for c in rt.cmd_calls if c.cmd[:3] == ("gcloud", "storage", "sign-url")]
-            self.assertGreaterEqual(len(sign_cmds), 2)
+            self.assertEqual(len(sign_cmds), 1)
             for sc in sign_cmds:
                 self.assertIn(f"--impersonate-service-account={SYNTH_GCS_SIGN_SA}", sc)
                 self.assertIn("--http-verb=GET", sc)
                 self.assertIn("--duration=60m", sc)
 
-            # Data and aux files were copied server-side via Put Block From URL
+            # Dataset file copied server-side via Put Block From URL; small auxiliary artifact streamed
             dst_prefix = f"gcp/{SYNTH_GCS_RUN_ID}"
             self.assertEqual(
                 world.target_blobs[f"{dst_prefix}/datasets/billing_detailed/2025-01/part-0000.parquet"],
@@ -447,10 +460,12 @@ class IcoPushGcsTest(unittest.TestCase):
             )
             self.assertEqual(world.target_blobs[f"{dst_prefix}/handoff.txt"], handoff_bytes)
 
-            # Only manifest.json was streamed via gcloud storage cat (not the dataset file)
+            # Only manifest.json and small auxiliary handoff.txt were streamed via gcloud storage cat (zero dataset files)
             cat_cmds = [c.cmd for c in rt.stream_cmd_calls if c.cmd[:3] == ("gcloud", "storage", "cat")]
-            self.assertEqual(len(cat_cmds), 1)
-            self.assertTrue(cat_cmds[0][3].endswith("/manifest.json"))
+            self.assertEqual(len(cat_cmds), 2)
+            self.assertTrue(any(c[3].endswith("/manifest.json") for c in cat_cmds))
+            self.assertTrue(any(c[3].endswith("/handoff.txt") for c in cat_cmds))
+            self.assertFalse(any("/datasets/" in c[3] for c in cat_cmds))
 
             receipt = json.loads(
                 world.target_blobs[f"{dst_prefix}/transfer_receipt.json"].decode("utf-8")
@@ -466,6 +481,11 @@ class IcoPushGcsTest(unittest.TestCase):
                 "source_crc32c_and_head_bytes_and_content_md5",
             )
             self.assertTrue(ds_entry["verified"])
+            aux_entry = next(f for f in receipt["files"] if f["path"] == "handoff.txt")
+            self.assertEqual(
+                aux_entry["computed_sha256"],
+                hashlib.sha256(handoff_bytes).hexdigest(),
+            )
 
             # Strict redaction: X-Goog-Signature and target sig must never appear in stdout, stderr, or receipt
             combined_text = stdout + stderr + receipt_out.read_text(encoding="utf-8")
@@ -869,7 +889,7 @@ class IcoPushGcsTest(unittest.TestCase):
             override_size=six_gib,
         )
 
-        # 1. Streaming > 5 GiB in GCP Cloud Shell TTY + decline -> exit 2
+        # 1a. Streaming > 5 GiB in GCP Cloud Shell TTY + decline -> exit 2
         rt_decline = FakeRuntime(
             tty=True,
             prompt_responses=["n"],
@@ -887,6 +907,46 @@ class IcoPushGcsTest(unittest.TestCase):
         self.assertEqual(rc_d, 2)
         self.assertIn("GCP Cloud Shell", out_d)
         self.assertIn("aborted", err_d.lower())
+
+        # 1b. Streaming > 5 GiB in GCP Cloud Shell TTY + confirm -> proceeds (exit 0)
+        rt_confirm = FakeRuntime(
+            tty=True,
+            prompt_responses=["y"],
+            env={
+                "ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS,
+                "CLOUD_SHELL": "true",
+            },
+            cmd_handler=world.handle_cmd,
+            stream_cmd_handler=world.handle_stream_cmd,
+            http_handler=world.handle_http,
+        )
+        rc_c, out_c, err_c = _invoke(
+            self.mod, ["--source", SYNTH_GCS_SOURCE_URI, "--dry-run"], rt_confirm
+        )
+        self.assertEqual(rc_c, 0, f"stderr={err_c}")
+        self.assertIn("GCP Cloud Shell", out_c)
+        self.assertEqual(len(rt_confirm.prompts), 1)
+
+        # 1c. Streaming > 5 GiB in GCP Cloud Shell with --non-interactive -> exit 2 without prompting
+        rt_ni = FakeRuntime(
+            tty=True,
+            prompt_responses=["y"],
+            env={
+                "ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS,
+                "CLOUD_SHELL": "true",
+            },
+            cmd_handler=world.handle_cmd,
+            stream_cmd_handler=world.handle_stream_cmd,
+            http_handler=world.handle_http,
+        )
+        rc_ni, out_ni, err_ni = _invoke(
+            self.mod,
+            ["--source", SYNTH_GCS_SOURCE_URI, "--non-interactive", "--dry-run"],
+            rt_ni,
+        )
+        self.assertEqual(rc_ni, 2)
+        self.assertIn("GCP Cloud Shell", out_ni + err_ni)
+        self.assertEqual(rt_ni.prompts, [])
 
         # 2. Server-side copy with --gcs-sign-sa in GCP Cloud Shell > 5 GiB -> no streaming warning or prompt
         rt_ss = FakeRuntime(

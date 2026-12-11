@@ -19,14 +19,22 @@ from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 
 from ico_bridge.errors import BridgeUsageError, PullTransferError
 from ico_bridge.pull_runtime import (
+    header_ci,
     runtime_getenv,
     runtime_read_stdin,
     runtime_sleep,
     runtime_stream_cmd,
 )
 
-_CLI_SAS_SIG_RE = re.compile(r"(?:[?&]sig=)", re.IGNORECASE)
-_SIG_VALUE_RE = re.compile(r"([?&]sig=)[^&\s\"'<>#]+", re.IGNORECASE)
+_CLI_SAS_SIG_RE = re.compile(
+    r"(?:[?&](?:sig|x-amz-signature|x-goog-signature)=)",
+    re.IGNORECASE,
+)
+_AZURE_SAS_SIG_RE = re.compile(r"[?&]sig=", re.IGNORECASE)
+_SIG_VALUE_RE = re.compile(
+    r"([?&](?:sig|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature)=)[^&\s\"'<>#]+",
+    re.IGNORECASE,
+)
 _URL_WITH_QUERY_RE = re.compile(r"(https?://[^\s\"'<>?#]+)(?:\?[^\s\"'<>#]*)?(?:#[^\s\"'<>]*)?", re.IGNORECASE)
 
 
@@ -55,23 +63,15 @@ def sanitize_text(text: str, secrets: Sequence[str] = ()) -> str:
 
 
 def reject_cli_sas_signatures(argv: Sequence[str]) -> None:
-    """Hard-fail (exit 2) if any raw CLI argument carries a SAS `?sig=` / `&sig=` signature."""
+    """Hard-fail (exit 2) if any raw CLI argument carries a signed URL query signature."""
     for arg in argv:
         if _CLI_SAS_SIG_RE.search(arg):
             raise BridgeUsageError(
-                "Refusing raw SAS URL containing query signature ('?sig=' / '&sig=') on CLI "
-                "arguments. Supply source or target SAS credentials strictly via "
-                "--source-sas-file / --source-sas-env, --target-sas-file / --target-sas-env, "
-                "or an interactive hidden TTY prompt."
+                "Refusing raw signed URL containing query signature ('sig=', 'X-Amz-Signature=', "
+                "or 'X-Goog-Signature=') on CLI arguments. Supply source or target SAS credentials "
+                "strictly via --source-sas-file / --source-sas-env, --target-sas-file / "
+                "--target-sas-env, or an interactive hidden TTY prompt."
             )
-
-
-def _header_ci(headers: Mapping[str, str], name: str) -> Optional[str]:
-    target = name.lower()
-    for key, val in headers.items():
-        if key.lower() == target:
-            return val
-    return None
 
 
 @dataclass(frozen=True)
@@ -753,7 +753,7 @@ class AzureBlobSasPullSource:
                     "Azure Blob pull SAS URL must use HTTPS (https://<account>.blob.core.windows.net/...)."
                 )
             sas_query = parsed.query.strip()
-            if not sas_query or not _CLI_SAS_SIG_RE.search("?" + sas_query):
+            if not sas_query or not _AZURE_SAS_SIG_RE.search("?" + sas_query):
                 raise BridgeUsageError(
                     "Azure Blob pull SAS URL is missing a valid query signature ('sig=')."
                 )
@@ -784,7 +784,7 @@ class AzureBlobSasPullSource:
                     f"Azure Blob --source must be an HTTPS URL: {redact_url(source_uri)!r}"
                 )
             sas_query = raw_sas.lstrip("?").strip()
-            if not sas_query or not _CLI_SAS_SIG_RE.search("?" + sas_query):
+            if not sas_query or not _AZURE_SAS_SIG_RE.search("?" + sas_query):
                 raise BridgeUsageError(
                     "Azure Blob pull SAS token is missing a valid query signature ('sig=')."
                 )
@@ -866,7 +866,7 @@ class AzureBlobSasPullSource:
         redacted = redact_url(url)
         resp = self._http_request_with_retry("HEAD", url)
         headers = getattr(resp, "headers", None) or {}
-        cl_raw = _header_ci(headers, "content-length")
+        cl_raw = header_ci(headers, "content-length")
         if cl_raw is None:
             raise PullTransferError(
                 f"Source Azure Blob HEAD response missing Content-Length for {redacted}."
@@ -881,8 +881,8 @@ class AzureBlobSasPullSource:
             raise PullTransferError(
                 f"Source Azure Blob HEAD response negative Content-Length {size} for {redacted}."
             )
-        md5_val = _header_ci(headers, "content-md5")
-        etag_val = _header_ci(headers, "etag")
+        md5_val = header_ci(headers, "content-md5")
+        etag_val = header_ci(headers, "etag")
         return SourceObjectMeta(
             size=size,
             content_md5=(md5_val.strip() if md5_val and md5_val.strip() else None),

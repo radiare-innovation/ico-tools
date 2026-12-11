@@ -187,6 +187,7 @@ class FakeAzureBlobTarget:
         head_403_error_code: str = "AuthorizationPermissionMismatch",
         transient_failures: Optional[Dict[Tuple[str, str], List[int]]] = None,
         fail_on_path: Optional[str] = None,
+        omit_head_md5_suffixes: Tuple[str, ...] = (),
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.allow_head = allow_head
@@ -195,16 +196,26 @@ class FakeAzureBlobTarget:
             k: list(v) for k, v in (transient_failures or {}).items()
         }
         self.fail_on_path = fail_on_path
+        self.omit_head_md5_suffixes = omit_head_md5_suffixes
         self.staged_blocks: Dict[str, Dict[str, bytes]] = {}
         self.blobs: Dict[str, bytes] = {}
         self.blob_md5: Dict[str, Optional[str]] = {}
+        self.blob_metadata: Dict[str, Dict[str, str]] = {}
         self.blob_content_types: Dict[str, str] = {}
         self.commit_order: List[str] = []
         self.operations: List[Tuple[str, str, Optional[str]]] = []
 
-    def seed_blob(self, rel_path: str, data: bytes, *, content_md5: Optional[str] = None) -> None:
+    def seed_blob(
+        self,
+        rel_path: str,
+        data: bytes,
+        *,
+        content_md5: Optional[str] = None,
+        metadata: Optional[Dict[str, str]] = None,
+    ) -> None:
         self.blobs[rel_path] = data
         self.blob_md5[rel_path] = content_md5
+        self.blob_metadata[rel_path] = dict(metadata or {})
 
     def _rel_path(self, url: str) -> Tuple[str, Dict[str, List[str]]]:
         parsed = urllib.parse.urlsplit(url)
@@ -257,8 +268,11 @@ class FakeAzureBlobTarget:
             if rel not in self.blobs:
                 return HttpResponse(404, b"", {"x-ms-error-code": "BlobNotFound"})
             resp_headers = {"Content-Length": str(len(self.blobs[rel]))}
-            if self.blob_md5.get(rel):
+            omit_md5 = any(rel.endswith(suf) for suf in self.omit_head_md5_suffixes)
+            if not omit_md5 and self.blob_md5.get(rel):
                 resp_headers["Content-MD5"] = str(self.blob_md5[rel])
+            for mk, mv in self.blob_metadata.get(rel, {}).items():
+                resp_headers[f"x-ms-meta-{mk}"] = mv
             return HttpResponse(200, b"", resp_headers)
 
         if method == "PUT":
@@ -290,6 +304,11 @@ class FakeAzureBlobTarget:
                 final_bytes = bytes(assembled)
                 self.blobs[rel] = final_bytes
                 self.blob_md5[rel] = hdrs.get("x-ms-blob-content-md5")
+                self.blob_metadata[rel] = {
+                    k[len("x-ms-meta-") :]: v
+                    for k, v in hdrs.items()
+                    if k.startswith("x-ms-meta-")
+                }
                 self.blob_content_types[rel] = hdrs.get("x-ms-blob-content-type", "")
                 self.commit_order.append(rel)
                 return HttpResponse(201, b"", {})
@@ -302,6 +321,11 @@ class FakeAzureBlobTarget:
                 return HttpResponse(400, b"Blob Content-MD5 mismatch", {})
             self.blobs[rel] = payload
             self.blob_md5[rel] = req_md5
+            self.blob_metadata[rel] = {
+                k[len("x-ms-meta-") :]: v
+                for k, v in hdrs.items()
+                if k.startswith("x-ms-meta-")
+            }
             self.blob_content_types[rel] = hdrs.get("content-type", "")
             self.commit_order.append(rel)
             return HttpResponse(201, b"", {})
@@ -1132,6 +1156,45 @@ class IcoPushResumeFallbackDryRunAndSmokeTest(unittest.TestCase):
             receipt = json.loads(target.blobs[f"azure/{run_id}/transfer_receipt.json"].decode("utf-8"))
             self.assertEqual(receipt["endpoints"]["target_base_uri"], hns_base)
             self.assertEqual(receipt["endpoints"]["target_run_uri"], f"{hns_base}/azure/{run_id}")
+
+    def test_rcw_post_upload_head_missing_content_md5_fails_exit_1_for_streaming_and_receipt(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            run_dir = _make_direct_run(Path(tmpdir))
+
+            # 1. Streaming dataset upload whose post-upload HEAD omits Content-MD5 -> exit 1, no receipt
+            target_ds = FakeAzureBlobTarget(
+                allow_head=True,
+                omit_head_md5_suffixes=("part-0000.csv.gz",),
+            )
+            rt_ds = FakeRuntime(
+                env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS},
+                http_handler=target_ds.handle,
+            )
+            rc_ds, _, err_ds = _invoke(self.mod, ["--source", str(run_dir)], rt_ds)
+            self.assertEqual(rc_ds, 1)
+            self.assertIn("content-md5", err_ds.lower())
+            self.assertFalse(any(k.endswith("transfer_receipt.json") for k in target_ds.blobs))
+
+            # 2. transfer_receipt.json whose post-upload HEAD omits Content-MD5 -> exit 1
+            receipt_out = Path(tmpdir) / "local_receipt.json"
+            target_rec = FakeAzureBlobTarget(
+                allow_head=True,
+                omit_head_md5_suffixes=("transfer_receipt.json",),
+            )
+            rt_rec = FakeRuntime(
+                env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS},
+                http_handler=target_rec.handle,
+            )
+            rc_rec, _, err_rec = _invoke(
+                self.mod,
+                ["--source", str(run_dir), "--receipt-out", str(receipt_out)],
+                rt_rec,
+            )
+            self.assertEqual(rc_rec, 1)
+            self.assertIn("transfer_receipt.json", err_rec.lower())
+            self.assertFalse(receipt_out.exists())
 
 
 if __name__ == "__main__":

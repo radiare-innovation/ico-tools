@@ -12,7 +12,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ico_bridge.errors import (
     BridgeIntegrityError,
@@ -230,14 +230,19 @@ def validate_pull_manifest_gates(
     *,
     allow_partial: bool = False,
     allow_channel_partner: bool = False,
+    confirm_partial: Optional[Callable[[], bool]] = None,
+    confirm_channel_partner: Optional[Callable[[], bool]] = None,
 ) -> Tuple[str, str, bool, bool]:
     """Validate manifest v2 structure plus pull hard-fail and opt-in policy gates.
 
     Hard-fails (exit 2) on:
     - invalid schema_version, hyperscaler, datasets[], schema_profiles, or path traversal
+    - transfer_receipt.json listed in handoff.artifacts
     - status == 'blocked' or status == 'dry_run' (never overridable)
-    - status == 'partial' unless allow_partial is True
     - Channel Partner / commercial_pricing_valid == False unless allow_channel_partner is True
+      or interactive TTY confirmation callback returns True
+    - status == 'partial' unless allow_partial is True or interactive TTY confirmation
+      callback returns True
 
     Returns ``(hyperscaler, manifest_status, is_channel_partner, commercial_pricing_valid)``.
     """
@@ -255,9 +260,10 @@ def validate_pull_manifest_gates(
             f"Refusing to pull run with manifest status {manifest_status!r}."
         )
 
+    # Validate all structural rules BEFORE prompting for any interactive confirmation gates.
     hyperscaler, is_channel_partner, commercial_pricing_valid = validate_manifest_and_gates(
         manifest,
-        BridgeOptions(allow_channel_partner=allow_channel_partner),
+        BridgeOptions(allow_channel_partner=True),
     )
 
     tool = manifest.get("tool")
@@ -313,13 +319,29 @@ def validate_pull_manifest_gates(
             if not isinstance(artifacts, list):
                 raise ManifestValidationError("Manifest 'handoff.artifacts' must be a list.")
             for a_idx, artifact in enumerate(artifacts):
-                validate_artifact_rel_path(artifact, f"handoff.artifacts[{a_idx}]")
+                validated_art = validate_artifact_rel_path(artifact, f"handoff.artifacts[{a_idx}]")
+                if validated_art == "transfer_receipt.json":
+                    raise ManifestValidationError(
+                        "handoff.artifacts must not list 'transfer_receipt.json' "
+                        "(transfer_receipt.json is written strictly last by the transfer tool)."
+                    )
+
+    if (not commercial_pricing_valid or is_channel_partner) and not allow_channel_partner:
+        if confirm_channel_partner is None or not confirm_channel_partner():
+            raise ChannelPartnerGateError(
+                "Refusing to pull a Channel Partner / non-contracted pricing manifest "
+                "(scope.commercial_pricing_valid is false or scope.is_channel_partner is true). "
+                "Re-run with --allow-channel-partner (or confirm interactively in a TTY) "
+                "to acknowledge retail/pro-forma pricing."
+            )
 
     if manifest_status == "partial" and not allow_partial:
-        raise PartialManifestGateError(
-            "Refusing to pull a partial extraction run (manifest.status is 'partial'). "
-            "Re-run with --allow-partial to explicitly acknowledge partial coverage."
-        )
+        if confirm_partial is None or not confirm_partial():
+            raise PartialManifestGateError(
+                "Refusing to pull a partial extraction run (manifest.status is 'partial'). "
+                "Re-run with --allow-partial (or confirm interactively in a TTY) "
+                "to explicitly acknowledge partial coverage."
+            )
 
     return hyperscaler, manifest_status, is_channel_partner, commercial_pricing_valid
 

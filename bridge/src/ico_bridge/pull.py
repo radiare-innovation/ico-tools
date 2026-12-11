@@ -16,7 +16,7 @@ import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Protocol, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, Type
 from urllib.parse import urlsplit
 
 from ico_bridge import __version__
@@ -28,7 +28,13 @@ from ico_bridge.errors import (
     ServerSideRequiredError,
 )
 from ico_bridge.manifest import validate_pull_manifest_gates
-from ico_bridge.pull_runtime import DefaultPullRuntime, runtime_getenv, runtime_utc_now
+from ico_bridge.pull_runtime import (
+    DefaultPullRuntime,
+    runtime_getenv,
+    runtime_is_tty,
+    runtime_prompt_confirm,
+    runtime_utc_now,
+)
 from ico_bridge.pull_sources import (
     AwsS3PullSource,
     AzureBlobSasPullSource,
@@ -136,14 +142,26 @@ def _update_crc32c(crc: int, data: bytes) -> int:
     return crc
 
 
-class PullDestination(Protocol):
-    """Destination abstraction so local disk (#6) and ADLS Gen2 (#9) share pull orchestration."""
+@dataclass(frozen=True)
+class _ValidatedRunContext:
+    """Validated Phase 0 manifest and runtime context shared by ADLS and local pull flows."""
 
-    @property
-    def transport_name(self) -> str: ...
-
-    @property
-    def redacted_destination_uri(self) -> str: ...
+    options: PullOptions
+    rt: Any
+    source: PullSource
+    started_at: str
+    manifest: Dict[str, Any]
+    manifest_bytes: bytes
+    manifest_sha256: str
+    manifest_md5_b64: str
+    hyperscaler: str
+    manifest_status: str
+    commercial_pricing_valid: bool
+    run_id: str
+    source_mode: str
+    customer_id: str
+    acknowledged_partial: bool
+    acknowledged_channel_partner: bool
 
 
 def _hash_file(path: Path, *, include_crc32c: bool = False) -> _FileHashes:
@@ -719,11 +737,103 @@ def _is_remote_blob_verified(
     return False, ""
 
 
+def _verify_post_upload_head(
+    client: AzureAdlsTargetClient,
+    rel_path: str,
+    *,
+    expected_bytes: int,
+    expected_md5_b64: Optional[str],
+    phase_label: str = "Post-upload",
+    error_cls: Type[Exception] = PullTransferError,
+) -> RemoteBlobInfo:
+    """Verify target blob Content-Length and Content-MD5 via HEAD after ADLS write under rcw."""
+    post = client.head_blob(rel_path)
+    if post is None:
+        raise error_cls(
+            f"{phase_label} HEAD verification failed: {rel_path} not found at ADLS target."
+        )
+    if post.content_length != expected_bytes:
+        raise error_cls(
+            f"{phase_label} Content-Length mismatch for {rel_path}: "
+            f"expected {expected_bytes}, target reported {post.content_length}."
+        )
+    if expected_md5_b64 is not None:
+        if post.content_md5 is None:
+            raise error_cls(
+                f"{phase_label} HEAD verification failed for {rel_path}: "
+                f"target omitted Content-MD5 (expected {expected_md5_b64})."
+            )
+        if post.content_md5 != expected_md5_b64:
+            raise error_cls(
+                f"{phase_label} Content-MD5 mismatch for {rel_path}: "
+                f"expected {expected_md5_b64}, target reported {post.content_md5}."
+            )
+    return post
+
+
+def _build_transfer_receipt(
+    ctx: _ValidatedRunContext,
+    *,
+    transport: str,
+    endpoints: Dict[str, Any],
+    dataset_file_count: int,
+    auxiliary_file_count: int,
+    receipt_files: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Build a canonical transfer_receipt.json (schema_version 1.0) payload."""
+    completed_at = _iso_utc(runtime_utc_now(ctx.rt))
+    skipped_entries = [f for f in receipt_files if f["skipped_verified"]]
+    transferred_entries = [f for f in receipt_files if not f["skipped_verified"]]
+    transfer_id = f"pull-{ctx.run_id or 'run'}-{ctx.manifest_sha256[:12]}"
+    return {
+        "schema_version": TRANSFER_RECEIPT_SCHEMA_VERSION,
+        "status": "complete",
+        "transfer_id": transfer_id,
+        "direction": "operator_pull",
+        "transport": transport,
+        "tool": {
+            "name": "ico-bridge pull",
+            "version": __version__,
+            "started_at": ctx.started_at,
+            "completed_at": completed_at,
+        },
+        "run": {
+            "manifest_schema_version": str(ctx.manifest.get("schema_version") or ""),
+            "manifest_sha256": ctx.manifest_sha256,
+            "customer_id": ctx.customer_id,
+            "hyperscaler": ctx.hyperscaler,
+            "run_id": ctx.run_id,
+            "manifest_status": ctx.manifest_status,
+            "source_mode": ctx.source_mode,
+            "commercial_pricing_valid": ctx.commercial_pricing_valid,
+            "acknowledged_gates": {
+                "allow_partial": bool(ctx.acknowledged_partial),
+                "allow_channel_partner": bool(ctx.acknowledged_channel_partner),
+            },
+        },
+        "endpoints": endpoints,
+        "totals": {
+            "dataset_files": dataset_file_count,
+            "auxiliary_files": auxiliary_file_count,
+            "manifest_files": 1,
+            "total_files": len(receipt_files),
+            "skipped_verified_files": len(skipped_entries),
+            "transferred_files": len(transferred_entries),
+            "transferred_bytes": sum(int(f["bytes"]) for f in transferred_entries),
+            "skipped_verified_bytes": sum(int(f["bytes"]) for f in skipped_entries),
+            "verified_bytes": sum(int(f["bytes"]) for f in receipt_files),
+        },
+        "files": receipt_files,
+        "source_cleanup_not_performed": True,
+    }
+
+
 def _upload_streaming_to_adls(
     *,
     client: AzureAdlsTargetClient,
     rel_path: str,
     role: str,
+    dataset_name: Optional[str],
     chunks: Iterable[bytes],
     expected_bytes: Optional[int],
     manifest_checksum: Optional[Dict[str, Any]],
@@ -803,27 +913,15 @@ def _upload_streaming_to_adls(
 
     target_md5 = hashes.md5_b64
     if client.head_supported:
-        post = client.head_blob(rel_path)
-        if post is None:
-            raise PullTransferError(
-                f"Post-upload HEAD verification failed: {rel_path} not found at ADLS target."
-            )
-        if post.content_length != total_read:
-            raise PullTransferError(
-                f"Post-upload Content-Length mismatch for {rel_path}: "
-                f"expected {total_read}, target reported {post.content_length}."
-            )
-        if post.content_md5 is None:
-            raise PullTransferError(
-                f"Post-upload HEAD verification failed for {rel_path}: "
-                f"target omitted Content-MD5 (expected {hashes.md5_b64})."
-            )
-        if post.content_md5 != hashes.md5_b64:
-            raise PullTransferError(
-                f"Post-upload Content-MD5 mismatch for {rel_path}: "
-                f"expected {hashes.md5_b64}, target reported {post.content_md5}."
-            )
-        target_md5 = post.content_md5
+        post = _verify_post_upload_head(
+            client,
+            rel_path,
+            expected_bytes=total_read,
+            expected_md5_b64=hashes.md5_b64,
+            phase_label="Post-upload",
+            error_cls=PullTransferError,
+        )
+        target_md5 = post.content_md5 or hashes.md5_b64
         verification_method = f"{base_method}+head_verified"
     else:
         verification_method = f"{base_method}+cw_put_md5"
@@ -831,6 +929,7 @@ def _upload_streaming_to_adls(
     return {
         "path": rel_path,
         "role": role,
+        "dataset": dataset_name,
         "bytes": total_read,
         "transport": transport_used,
         "skipped_verified": False,
@@ -847,6 +946,7 @@ def _upload_server_side_to_adls(
     client: AzureAdlsTargetClient,
     rel_path: str,
     role: str,
+    dataset_name: Optional[str],
     source_url: str,
     expected_bytes: int,
     manifest_checksum: Optional[Dict[str, Any]],
@@ -891,27 +991,14 @@ def _upload_server_side_to_adls(
     )
 
     if client.head_supported:
-        post = client.head_blob(rel_path)
-        if post is None:
-            raise BridgeIntegrityError(
-                f"Post-copy HEAD verification failed: {rel_path} not found at ADLS target."
-            )
-        if post.content_length != expected_bytes:
-            raise BridgeIntegrityError(
-                f"Post-copy Content-Length mismatch for {rel_path}: "
-                f"expected {expected_bytes}, target reported {post.content_length}."
-            )
-        if verified_md5_b64 is not None:
-            if post.content_md5 is None:
-                raise BridgeIntegrityError(
-                    f"Post-copy HEAD verification failed for {rel_path}: "
-                    f"target omitted Content-MD5 (expected {verified_md5_b64})."
-                )
-            if post.content_md5 != verified_md5_b64:
-                raise BridgeIntegrityError(
-                    f"Post-copy Content-MD5 mismatch for {rel_path}: "
-                    f"expected {verified_md5_b64}, target reported {post.content_md5}."
-                )
+        post = _verify_post_upload_head(
+            client,
+            rel_path,
+            expected_bytes=expected_bytes,
+            expected_md5_b64=verified_md5_b64,
+            phase_label="Post-copy",
+            error_cls=BridgeIntegrityError,
+        )
         target_md5 = post.content_md5
         md5_verified = verified_md5_b64 is not None and post.content_md5 == verified_md5_b64
         verification_method = _server_side_verification_method(
@@ -930,6 +1017,7 @@ def _upload_server_side_to_adls(
     return {
         "path": rel_path,
         "role": role,
+        "dataset": dataset_name,
         "bytes": expected_bytes,
         "transport": "put_block_from_url",
         "skipped_verified": False,
@@ -941,23 +1029,17 @@ def _upload_server_side_to_adls(
     }
 
 
-def _run_pull_adls(
-    *,
-    options: PullOptions,
-    rt: Any,
-    source: PullSource,
-    started_at: str,
-    manifest: Dict[str, Any],
-    manifest_bytes: bytes,
-    manifest_sha256: str,
-    manifest_md5_b64: str,
-    hyperscaler: str,
-    manifest_status: str,
-    commercial_pricing_valid: bool,
-    run_id: str,
-    source_mode: str,
-    customer_id: str,
-) -> PullResult:
+def _run_pull_adls(ctx: _ValidatedRunContext) -> PullResult:
+    options = ctx.options
+    rt = ctx.rt
+    source = ctx.source
+    manifest = ctx.manifest
+    manifest_bytes = ctx.manifest_bytes
+    manifest_sha256 = ctx.manifest_sha256
+    manifest_md5_b64 = ctx.manifest_md5_b64
+    hyperscaler = ctx.hyperscaler
+    run_id = ctx.run_id
+
     if not run_id.strip():
         raise ManifestValidationError(
             "Manifest tool.run_id must be a non-empty string for ADLS Gen2 pull."
@@ -992,15 +1074,16 @@ def _run_pull_adls(
     # Pre-copy source metadata verification across all enumerated dataset files BEFORE any target PUT.
     source_metas: Dict[str, SourceObjectMeta] = {}
     streaming_checksum_paths: set[str] = set()
-    dataset_entries_flat: List[Tuple[str, Optional[int], Optional[Dict[str, Any]]]] = []
+    dataset_entries_flat: List[Tuple[str, str, Optional[int], Optional[Dict[str, Any]]]] = []
     for ds in manifest.get("datasets", []):
+        ds_name = str(ds.get("name") or "")
         for f_entry in ds.get("files", []):
             rel_path = str(f_entry["path"])
             expected_bytes: Optional[int] = f_entry.get("bytes")
             checksum = (
                 f_entry.get("checksum") if isinstance(f_entry.get("checksum"), dict) else None
             )
-            dataset_entries_flat.append((rel_path, expected_bytes, checksum))
+            dataset_entries_flat.append((ds_name, rel_path, expected_bytes, checksum))
             meta = source.stat_object(rel_path)
             client.register_secrets(source.secrets_to_redact)
             _verify_source_metadata(rel_path, expected_bytes, checksum, meta)
@@ -1021,7 +1104,7 @@ def _run_pull_adls(
         has_server_side_dataset = any(
             (eb if eb is not None else source_metas[rp].size) > 0
             and rp not in streaming_checksum_paths
-            for rp, eb, _ck in dataset_entries_flat
+            for _ds_name, rp, eb, _ck in dataset_entries_flat
         )
         planned_transport = "mixed" if has_server_side_dataset else "stream_put_block"
     else:
@@ -1048,7 +1131,7 @@ def _run_pull_adls(
     dataset_transports_used: set[str] = set()
 
     # Phase 1: Transfer/skip-verify all datasets[].files[]
-    for rel_path, expected_bytes, checksum in dataset_entries_flat:
+    for ds_name, rel_path, expected_bytes, checksum in dataset_entries_flat:
         source_meta = source_metas[rel_path]
         effective_bytes = expected_bytes if expected_bytes is not None else source_meta.size
 
@@ -1071,6 +1154,7 @@ def _run_pull_adls(
                     skipped_entry = {
                         "path": rel_path,
                         "role": "dataset",
+                        "dataset": ds_name,
                         "bytes": effective_bytes,
                         "transport": "skipped_verified",
                         "skipped_verified": True,
@@ -1094,6 +1178,7 @@ def _run_pull_adls(
                 client=client,
                 rel_path=rel_path,
                 role="dataset",
+                dataset_name=ds_name,
                 chunks=(),
                 expected_bytes=0,
                 manifest_checksum=checksum,
@@ -1119,6 +1204,7 @@ def _run_pull_adls(
                         client=client,
                         rel_path=rel_path,
                         role="dataset",
+                        dataset_name=ds_name,
                         source_url=signed_url,
                         expected_bytes=effective_bytes,
                         manifest_checksum=checksum,
@@ -1149,6 +1235,7 @@ def _run_pull_adls(
                 client=client,
                 rel_path=rel_path,
                 role="dataset",
+                dataset_name=ds_name,
                 chunks=source.iter_chunks(
                     rel_path, block_size_bytes, expected_bytes=effective_bytes
                 ),
@@ -1168,13 +1255,14 @@ def _run_pull_adls(
     seen_aux: set[str] = set()
     for art in raw_artifacts:
         art_rel = str(art)
-        if art_rel in ("manifest.json", "transfer_receipt.json") or art_rel in seen_aux:
+        if art_rel == "manifest.json" or art_rel in seen_aux:
             continue
         seen_aux.add(art_rel)
         aux_rec = _upload_streaming_to_adls(
             client=client,
             rel_path=art_rel,
             role="auxiliary",
+            dataset_name=None,
             chunks=source.iter_chunks(art_rel, block_size_bytes),
             expected_bytes=None,
             manifest_checksum=None,
@@ -1201,6 +1289,7 @@ def _run_pull_adls(
                     {
                         "path": "manifest.json",
                         "role": "manifest",
+                        "dataset": None,
                         "bytes": len(manifest_bytes),
                         "transport": "skipped_verified",
                         "skipped_verified": True,
@@ -1220,6 +1309,7 @@ def _run_pull_adls(
             client=client,
             rel_path="manifest.json",
             role="manifest",
+            dataset_name=None,
             chunks=manifest_chunks,
             expected_bytes=len(manifest_bytes),
             manifest_checksum={"algorithm": "sha256", "value": manifest_sha256},
@@ -1228,7 +1318,6 @@ def _run_pull_adls(
         receipt_files.append(manifest_rec)
 
     # Phase 4: Write transfer_receipt.json (schema_version: "1.0") strictly last
-    completed_at = _iso_utc(runtime_utc_now(rt))
     sas_mode = "rcw" if client.head_supported else "cw"
     if not dataset_transports_used or dataset_transports_used == {"put_blob_empty"}:
         overall_transport = planned_transport
@@ -1239,56 +1328,19 @@ def _run_pull_adls(
     else:
         overall_transport = "mixed"
 
-    skipped_entries = [f for f in receipt_files if f["skipped_verified"]]
-    transferred_entries = [f for f in receipt_files if not f["skipped_verified"]]
-    transfer_id = f"pull-{run_id}-{manifest_sha256[:12]}"
-    receipt: Dict[str, Any] = {
-        "schema_version": TRANSFER_RECEIPT_SCHEMA_VERSION,
-        "status": "complete",
-        "transfer_id": transfer_id,
-        "direction": "operator_pull",
-        "transport": overall_transport,
-        "tool": {
-            "name": "ico-bridge pull",
-            "version": __version__,
-            "started_at": started_at,
-            "completed_at": completed_at,
-        },
-        "run": {
-            "manifest_schema_version": str(manifest.get("schema_version") or ""),
-            "manifest_sha256": manifest_sha256,
-            "customer_id": customer_id,
-            "hyperscaler": hyperscaler,
-            "run_id": run_id,
-            "manifest_status": manifest_status,
-            "source_mode": source_mode,
-            "commercial_pricing_valid": commercial_pricing_valid,
-            "acknowledged_gates": {
-                "allow_partial": bool(options.allow_partial),
-                "allow_channel_partner": bool(options.allow_channel_partner),
-            },
-        },
-        "endpoints": {
-            "source": source.redacted_source_uri,
-            "destination": target_run_uri,
+    receipt = _build_transfer_receipt(
+        ctx,
+        transport=overall_transport,
+        endpoints={
+            "source_uri": source.redacted_source_uri,
             "target_base_uri": target_sas.base_url,
             "target_run_uri": target_run_uri,
             "target_sas_permissions_mode": sas_mode,
         },
-        "totals": {
-            "dataset_files": dataset_file_count,
-            "auxiliary_files": auxiliary_file_count,
-            "manifest_files": 1,
-            "total_files": len(receipt_files),
-            "skipped_verified_files": len(skipped_entries),
-            "transferred_files": len(transferred_entries),
-            "transferred_bytes": sum(int(f["bytes"]) for f in transferred_entries),
-            "skipped_verified_bytes": sum(int(f["bytes"]) for f in skipped_entries),
-            "verified_bytes": sum(int(f["bytes"]) for f in receipt_files),
-        },
-        "files": receipt_files,
-        "source_cleanup_not_performed": True,
-    }
+        dataset_file_count=dataset_file_count,
+        auxiliary_file_count=auxiliary_file_count,
+        receipt_files=receipt_files,
+    )
 
     receipt_json = sanitize_text(
         json.dumps(receipt, indent=2) + "\n",
@@ -1301,26 +1353,14 @@ def _run_pull_adls(
         content_type="application/json",
     )
     if client.head_supported:
-        post_r = client.head_blob("transfer_receipt.json")
-        if post_r is None:
-            raise PullTransferError(
-                "Post-upload HEAD verification failed: transfer_receipt.json not found at ADLS target."
-            )
-        if post_r.content_length != len(receipt_bytes):
-            raise PullTransferError(
-                f"Post-upload Content-Length mismatch for transfer_receipt.json: "
-                f"expected {len(receipt_bytes)}, target reported {post_r.content_length}."
-            )
-        if post_r.content_md5 is None:
-            raise PullTransferError(
-                "Post-upload HEAD verification failed for transfer_receipt.json: "
-                f"target omitted Content-MD5 (expected {receipt_md5})."
-            )
-        if post_r.content_md5 != receipt_md5:
-            raise PullTransferError(
-                f"Post-upload Content-MD5 mismatch for transfer_receipt.json: "
-                f"expected {receipt_md5}, target reported {post_r.content_md5}."
-            )
+        _verify_post_upload_head(
+            client,
+            "transfer_receipt.json",
+            expected_bytes=len(receipt_bytes),
+            expected_md5_b64=receipt_md5,
+            phase_label="Post-upload",
+            error_cls=PullTransferError,
+        )
 
     local_receipt_path: Optional[Path] = None
     if options.receipt_out is not None:
@@ -1349,14 +1389,9 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
     # Validate target SAS input early if no --dest-dir and no source can satisfy missing target;
     # we resolve target SAS after source/manifest gates unless non-dest-dir has no target configured at all.
     if is_adls_target:
-        # Check target SAS availability/syntax BEFORE downloading anything if source is absent,
-        # or right after Phase 0 manifest validation (note: check presence now if target_sas_file missing).
         if options.target_sas_file is None and not (
             runtime_getenv(rt, options.target_sas_env or TARGET_SAS_ENV_VAR) or ""
         ).strip():
-            # Allow TTY prompt later only if interactive TTY; otherwise fail fast exit 2.
-            from ico_bridge.pull_runtime import runtime_is_tty
-
             if options.non_interactive or not runtime_is_tty(rt):
                 raise BridgeUsageError(
                     "Destination required: supply --dest-dir <path> for local pull, or provide "
@@ -1382,10 +1417,39 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ManifestValidationError(f"Invalid JSON in remote manifest.json: {exc}") from exc
 
+    acknowledged_partial = bool(options.allow_partial)
+    acknowledged_channel_partner = bool(options.allow_channel_partner)
+    interactive_tty = runtime_is_tty(rt) and not options.non_interactive
+
+    def _confirm_channel_partner() -> bool:
+        nonlocal acknowledged_channel_partner
+        if runtime_prompt_confirm(
+            rt,
+            "WARNING: Manifest indicates Channel Partner / non-contracted pricing "
+            "(scope.commercial_pricing_valid=false or scope.is_channel_partner=true). "
+            "Continue pull? [y/N]: ",
+        ):
+            acknowledged_channel_partner = True
+            return True
+        return False
+
+    def _confirm_partial() -> bool:
+        nonlocal acknowledged_partial
+        if runtime_prompt_confirm(
+            rt,
+            "WARNING: Manifest status is 'partial' (incomplete coverage). "
+            "Continue pull? [y/N]: ",
+        ):
+            acknowledged_partial = True
+            return True
+        return False
+
     hyperscaler, manifest_status, _is_cp, commercial_pricing_valid = validate_pull_manifest_gates(
         manifest,
         allow_partial=options.allow_partial,
         allow_channel_partner=options.allow_channel_partner,
+        confirm_partial=_confirm_partial if interactive_tty else None,
+        confirm_channel_partner=_confirm_channel_partner if interactive_tty else None,
     )
 
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
@@ -1395,23 +1459,27 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
     source_mode = str(tool_block.get("mode") or "storage")
     customer_id = str(manifest.get("customer_id") or "")
 
+    ctx = _ValidatedRunContext(
+        options=options,
+        rt=rt,
+        source=source,
+        started_at=started_at,
+        manifest=manifest,
+        manifest_bytes=manifest_bytes,
+        manifest_sha256=manifest_sha256,
+        manifest_md5_b64=manifest_md5_b64,
+        hyperscaler=hyperscaler,
+        manifest_status=manifest_status,
+        commercial_pricing_valid=commercial_pricing_valid,
+        run_id=run_id,
+        source_mode=source_mode,
+        customer_id=customer_id,
+        acknowledged_partial=acknowledged_partial,
+        acknowledged_channel_partner=acknowledged_channel_partner,
+    )
+
     if is_adls_target:
-        return _run_pull_adls(
-            options=options,
-            rt=rt,
-            source=source,
-            started_at=started_at,
-            manifest=manifest,
-            manifest_bytes=manifest_bytes,
-            manifest_sha256=manifest_sha256,
-            manifest_md5_b64=manifest_md5_b64,
-            hyperscaler=hyperscaler,
-            manifest_status=manifest_status,
-            commercial_pricing_valid=commercial_pricing_valid,
-            run_id=run_id,
-            source_mode=source_mode,
-            customer_id=customer_id,
-        )
+        return _run_pull_adls(ctx)
 
     assert options.dest_dir is not None
     dest_dir = Path(options.dest_dir).resolve()
@@ -1437,13 +1505,10 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
     receipt_files: List[Dict[str, Any]] = []
     dataset_file_count = 0
     auxiliary_file_count = 0
-    skipped_verified_count = 0
-    transferred_file_count = 0
-    transferred_bytes = 0
-    verified_bytes = 0
 
     # Phase 1: Download & verify all datasets[].files[]
     for ds in manifest.get("datasets", []):
+        ds_name = str(ds.get("name") or "")
         for f_entry in ds.get("files", []):
             rel_path = str(f_entry["path"])
             expected_bytes: Optional[int] = f_entry.get("bytes")
@@ -1498,19 +1563,14 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
 
             assert hashes is not None
             dataset_file_count += 1
-            verified_bytes += hashes.size
-            if skipped:
-                skipped_verified_count += 1
-            else:
-                transferred_file_count += 1
-                transferred_bytes += hashes.size
 
             receipt_files.append(
                 {
                     "path": rel_path,
                     "role": "dataset",
+                    "dataset": ds_name,
                     "bytes": hashes.size,
-                    "transport": "local_pull",
+                    "transport": "skipped_verified" if skipped else "local_pull",
                     "skipped_verified": skipped,
                     "manifest_checksum": dict(checksum) if checksum is not None else None,
                     "target_content_md5": hashes.md5_b64,
@@ -1526,7 +1586,7 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
     seen_aux = set()
     for art in raw_artifacts:
         art_rel = str(art)
-        if art_rel in ("manifest.json", "transfer_receipt.json") or art_rel in seen_aux:
+        if art_rel == "manifest.json" or art_rel in seen_aux:
             continue
         seen_aux.add(art_rel)
         target_path = (dest_dir / art_rel).resolve()
@@ -1550,13 +1610,11 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
                     pass
 
         auxiliary_file_count += 1
-        transferred_file_count += 1
-        transferred_bytes += aux_hashes.size
-        verified_bytes += aux_hashes.size
         receipt_files.append(
             {
                 "path": art_rel,
                 "role": "auxiliary",
+                "dataset": None,
                 "bytes": aux_hashes.size,
                 "transport": "local_pull",
                 "skipped_verified": False,
@@ -1575,13 +1633,11 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
     if manifest_hashes.size != len(manifest_bytes) or manifest_hashes.sha256_hex != manifest_sha256:
         raise BridgeIntegrityError("manifest.json failed post-write verification.")
 
-    transferred_file_count += 1
-    transferred_bytes += manifest_hashes.size
-    verified_bytes += manifest_hashes.size
     receipt_files.append(
         {
             "path": "manifest.json",
             "role": "manifest",
+            "dataset": None,
             "bytes": manifest_hashes.size,
             "transport": "local_pull",
             "skipped_verified": False,
@@ -1594,50 +1650,17 @@ def run_pull(options: PullOptions, runtime: Optional[Any] = None) -> PullResult:
     )
 
     # Phase 4: Write transfer_receipt.json (schema_version 1.0) strictly last
-    completed_at = _iso_utc(runtime_utc_now(rt))
-    transfer_id = f"pull-{run_id or 'run'}-{manifest_sha256[:12]}"
-    receipt: Dict[str, Any] = {
-        "schema_version": TRANSFER_RECEIPT_SCHEMA_VERSION,
-        "status": "complete",
-        "transfer_id": transfer_id,
-        "direction": "operator_pull",
-        "transport": "local_pull",
-        "tool": {
-            "name": "ico-bridge pull",
-            "version": __version__,
-            "started_at": started_at,
-            "completed_at": completed_at,
+    receipt = _build_transfer_receipt(
+        ctx,
+        transport="local_pull",
+        endpoints={
+            "source_uri": source.redacted_source_uri,
+            "dest_dir": str(dest_dir),
         },
-        "run": {
-            "manifest_schema_version": str(manifest.get("schema_version") or ""),
-            "manifest_sha256": manifest_sha256,
-            "customer_id": customer_id,
-            "hyperscaler": hyperscaler,
-            "run_id": run_id,
-            "manifest_status": manifest_status,
-            "source_mode": source_mode,
-            "commercial_pricing_valid": commercial_pricing_valid,
-            "acknowledged_gates": {
-                "allow_partial": bool(options.allow_partial),
-                "allow_channel_partner": bool(options.allow_channel_partner),
-            },
-        },
-        "endpoints": {
-            "source": source.redacted_source_uri,
-            "destination": str(dest_dir),
-        },
-        "totals": {
-            "dataset_files": dataset_file_count,
-            "auxiliary_files": auxiliary_file_count,
-            "total_files": len(receipt_files),
-            "skipped_verified_files": skipped_verified_count,
-            "transferred_files": transferred_file_count,
-            "transferred_bytes": transferred_bytes,
-            "verified_bytes": verified_bytes,
-        },
-        "files": receipt_files,
-        "source_cleanup_not_performed": True,
-    }
+        dataset_file_count=dataset_file_count,
+        auxiliary_file_count=auxiliary_file_count,
+        receipt_files=receipt_files,
+    )
 
     receipt_json = sanitize_text(
         json.dumps(receipt, indent=2) + "\n",

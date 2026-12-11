@@ -202,6 +202,7 @@ class FakeCloudTransferWorld:
         self.target_staged_blocks: Dict[str, Dict[str, bytes]] = {}
         self.target_blobs: Dict[str, bytes] = {}
         self.target_blob_md5: Dict[str, Optional[str]] = {}
+        self.target_blob_metadata: Dict[str, Dict[str, str]] = {}
         self.target_commit_order: List[str] = []
         self.target_operations: List[Tuple[str, str, Optional[str], Optional[str]]] = []
         self.copy_source_ranges: List[Tuple[str, str]] = []
@@ -250,10 +251,16 @@ class FakeCloudTransferWorld:
         self.s3_objects[(bucket, key.lstrip("/"))] = (data, meta)
 
     def seed_target_blob(
-        self, rel_path: str, data: bytes, *, content_md5: Optional[str] = None
+        self,
+        rel_path: str,
+        data: bytes,
+        *,
+        content_md5: Optional[str] = None,
+        metadata: Optional[Dict[str, str]] = None,
     ) -> None:
         self.target_blobs[rel_path] = data
         self.target_blob_md5[rel_path] = content_md5
+        self.target_blob_metadata[rel_path] = dict(metadata or {})
 
     def _fetch_copy_source(self, source_url: str, source_range: Optional[str]) -> Tuple[int, bytes, Dict[str, str]]:
         parsed = urllib.parse.urlsplit(source_url)
@@ -353,6 +360,8 @@ class FakeCloudTransferWorld:
             rh = {"Content-Length": str(len(self.target_blobs[rel]))}
             if not self.omit_target_head_md5 and self.target_blob_md5.get(rel):
                 rh["Content-MD5"] = str(self.target_blob_md5[rel])
+            for mk, mv in self.target_blob_metadata.get(rel, {}).items():
+                rh[f"x-ms-meta-{mk}"] = mv
             return HttpResponse(200, b"", rh)
 
         if method == "PUT":
@@ -408,6 +417,11 @@ class FakeCloudTransferWorld:
                 req_blob_md5 = hdrs.get("x-ms-blob-content-md5")
                 self.target_blobs[rel] = final_bytes
                 self.target_blob_md5[rel] = req_blob_md5
+                self.target_blob_metadata[rel] = {
+                    k[len("x-ms-meta-") :]: v
+                    for k, v in hdrs.items()
+                    if k.startswith("x-ms-meta-")
+                }
                 self.target_commit_order.append(rel)
                 return HttpResponse(201, b"", {})
 
@@ -419,6 +433,11 @@ class FakeCloudTransferWorld:
                 return HttpResponse(400, b"Blob Content-MD5 mismatch", {})
             self.target_blobs[rel] = payload
             self.target_blob_md5[rel] = req_md5
+            self.target_blob_metadata[rel] = {
+                k[len("x-ms-meta-") :]: v
+                for k, v in hdrs.items()
+                if k.startswith("x-ms-meta-")
+            }
             self.target_commit_order.append(rel)
             return HttpResponse(201, b"", {})
 
@@ -589,11 +608,11 @@ class IcoPushAzureBlobServerSideTest(unittest.TestCase):
         self.assertEqual(world.target_blobs[large_dst], large_payload)
         self.assertEqual(world.target_blob_md5[large_dst], _b64_md5(large_payload))
 
-        # Only manifest.json was fetched via GET; zero dataset/aux bytes downloaded to Cloud Shell
-        data_gets = [
-            op for op in world.az_source_http_ops if op[0] == "GET" and not op[1].endswith("/manifest.json")
+        # Zero dataset bytes were downloaded to Cloud Shell (only manifest.json + small auxiliary artifacts were streamed)
+        dataset_gets = [
+            op for op in world.az_source_http_ops if op[0] == "GET" and "/datasets/" in op[1]
         ]
-        self.assertEqual(data_gets, [])
+        self.assertEqual(dataset_gets, [])
 
         # Verify receipt contents and strict redaction of BOTH source and target SAS
         receipt_text = world.target_blobs[f"{dst_prefix}/transfer_receipt.json"].decode("utf-8")
@@ -630,6 +649,15 @@ class IcoPushAzureBlobServerSideTest(unittest.TestCase):
         self.assertEqual(
             by_path["datasets/usage_actual/2025-01/part-empty.parquet"]["transport"],
             "put_blob_empty",
+        )
+        # Auxiliary handoff.artifacts must always stream and populate computed_sha256
+        self.assertEqual(
+            by_path["handoff.txt"]["computed_sha256"],
+            hashlib.sha256(aux_handoff).hexdigest(),
+        )
+        self.assertEqual(
+            by_path["export.log"]["computed_sha256"],
+            hashlib.sha256(aux_log).hexdigest(),
         )
 
     def test_azure_byo_accepts_source_sas_via_file_stdin_env_and_hidden_prompt_and_refuses_cli_sig(
@@ -815,17 +843,19 @@ class IcoPushAwsS3ServerSideTest(unittest.TestCase):
         head_calls = [c.cmd for c in rt.cmd_calls if "head-object" in c.cmd]
         presign_calls = [c.cmd for c in rt.cmd_calls if "presign" in c.cmd]
         self.assertEqual(len(head_calls), 4)
-        self.assertEqual(len(presign_calls), 4)
+        self.assertEqual(len(presign_calls), 3)
         for cmd in head_calls + presign_calls:
             self.assertIn("--profile", cmd)
             self.assertIn("billing-ro", cmd)
             self.assertIn("--region", cmd)
             self.assertIn("us-east-1", cmd)
 
-        # Only manifest.json was streamed via aws s3 cp - (zero data files downloaded!)
-        self.assertEqual(len(rt.stream_cmd_calls), 1)
-        self.assertTrue(rt.stream_cmd_calls[0].cmd[-2] == "-" or "-" in rt.stream_cmd_calls[0].cmd)
-        self.assertIn("manifest.json", " ".join(rt.stream_cmd_calls[0].cmd))
+        # Only manifest.json and small auxiliary handoff.txt were streamed via aws s3 cp - (zero dataset files downloaded!)
+        self.assertEqual(len(rt.stream_cmd_calls), 2)
+        streamed_uris = [" ".join(c.cmd) for c in rt.stream_cmd_calls]
+        self.assertTrue(any("manifest.json" in u for u in streamed_uris))
+        self.assertTrue(any("handoff.txt" in u for u in streamed_uris))
+        self.assertFalse(any("/datasets/" in u for u in streamed_uris))
 
         # Verify 4-phase upload order and exact byte reconstruction
         dst_prefix = f"aws/{SYNTH_S3_RUN_ID}"
@@ -871,7 +901,15 @@ class IcoPushAwsS3ServerSideTest(unittest.TestCase):
         )
         self.assertEqual(
             by_path["datasets/usage_actual/2025-01/part-etag.parquet"]["verification_method"],
-            "source_etag_and_head_bytes",
+            "source_etag_and_head_bytes_and_content_md5",
+        )
+        self.assertEqual(
+            by_path["datasets/usage_actual/2025-01/part-etag.parquet"]["target_content_md5"],
+            _b64_md5(etag_payload),
+        )
+        self.assertEqual(
+            by_path["handoff.txt"]["computed_sha256"],
+            hashlib.sha256(aux_handoff).hexdigest(),
         )
         self.assertTrue(all(f["verified"] is True for f in receipt["files"]))
 
@@ -910,7 +948,7 @@ class IcoPushAwsS3ServerSideTest(unittest.TestCase):
         )
         manifest_bytes = json.dumps(manifest).encode("utf-8")
 
-        # 1. rcw resume: part-skip already has matching size at target -> skipped without presign or PUT
+        # 1a. rcw resume MUST NOT skip non-MD5 blob on matching size alone (or unverified metadata)
         world_rcw = FakeCloudTransferWorld(allow_target_head=True)
         world_rcw.add_s3_object(SYNTH_S3_BUCKET, f"{SYNTH_S3_PREFIX}/manifest.json", manifest_bytes)
         world_rcw.add_s3_object(
@@ -928,8 +966,11 @@ class IcoPushAwsS3ServerSideTest(unittest.TestCase):
             checksum_type="FULL_OBJECT",
         )
         dst_prefix = f"aws/{SYNTH_S3_RUN_ID}"
+        # Seed part-skip with same length but WITHOUT verified metadata -> must NOT skip!
         world_rcw.seed_target_blob(
-            f"{dst_prefix}/datasets/usage_actual/2025-01/part-skip.parquet", payload_skip
+            f"{dst_prefix}/datasets/usage_actual/2025-01/part-skip.parquet",
+            b"X" * len(payload_skip),
+            metadata={"ico_sha256": hashlib.sha256(payload_skip).hexdigest()},
         )
 
         rt_rcw = FakeRuntime(
@@ -940,6 +981,35 @@ class IcoPushAwsS3ServerSideTest(unittest.TestCase):
         )
         rc, _, stderr = _invoke(self.mod, ["--source", SYNTH_S3_SOURCE_URI], rt_rcw)
         self.assertEqual(rc, 0, f"stderr={stderr}")
+        receipt_first = json.loads(
+            world_rcw.target_blobs[f"{dst_prefix}/transfer_receipt.json"].decode("utf-8")
+        )
+        by_path_first = {f["path"]: f for f in receipt_first["files"]}
+        self.assertEqual(
+            by_path_first["datasets/usage_actual/2025-01/part-skip.parquet"]["transport"],
+            "put_block_from_url",
+        )
+        self.assertEqual(
+            world_rcw.target_blobs[f"{dst_prefix}/datasets/usage_actual/2025-01/part-skip.parquet"],
+            payload_skip,
+        )
+        # Verified upload stamped x-ms-meta-ico_sha256 and ico_checksum_verified=true
+        stamped = world_rcw.target_blob_metadata[
+            f"{dst_prefix}/datasets/usage_actual/2025-01/part-skip.parquet"
+        ]
+        self.assertEqual(stamped.get("ico_checksum_verified"), "true")
+        self.assertEqual(stamped.get("ico_sha256"), hashlib.sha256(payload_skip).hexdigest())
+
+        # 1b. Second rcw resume after verified upload: part-skip is skipped, part-new removed and re-copied
+        del world_rcw.target_blobs[f"{dst_prefix}/datasets/usage_actual/2025-01/part-new.parquet"]
+        rt_rcw2 = FakeRuntime(
+            env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS},
+            cmd_handler=world_rcw.handle_cmd,
+            stream_cmd_handler=world_rcw.handle_stream_cmd,
+            http_handler=world_rcw.handle_http,
+        )
+        rc1b, _, stderr1b = _invoke(self.mod, ["--source", SYNTH_S3_SOURCE_URI], rt_rcw2)
+        self.assertEqual(rc1b, 0, f"stderr={stderr1b}")
         receipt_rcw = json.loads(
             world_rcw.target_blobs[f"{dst_prefix}/transfer_receipt.json"].decode("utf-8")
         )
@@ -1822,7 +1892,7 @@ class IcoPushCloudShellStreamingGuardTest(unittest.TestCase):
             self.assertIn("timeout", (out2 + err2).lower())
             self.assertEqual(len(rt2.prompts), 1)
 
-            # 3. Non-TTY Cloud Shell + >5 GiB -> warns and proceeds without prompting
+            # 3a. Non-TTY Cloud Shell + >5 GiB -> warns and hard-fails exit 2 without prompting
             world3 = FakeCloudTransferWorld()
             rt3 = FakeRuntime(
                 tty=False,
@@ -1833,9 +1903,27 @@ class IcoPushCloudShellStreamingGuardTest(unittest.TestCase):
                 http_handler=world3.handle_http,
             )
             rc3, out3, err3 = _invoke(self.mod, ["--source", str(run_6gib), "--dry-run"], rt3)
-            self.assertEqual(rc3, 0, f"stderr={err3}")
+            self.assertEqual(rc3, 2)
             self.assertIn("azure cloud shell", (out3 + err3).lower())
             self.assertEqual(rt3.prompts, [])
+
+            # 3b. --non-interactive in Cloud Shell + >5 GiB (even with tty=True) -> hard-fails exit 2
+            world3b = FakeCloudTransferWorld()
+            rt3b = FakeRuntime(
+                tty=True,
+                prompt_responses=["y"],
+                env={
+                    "ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS,
+                    "AWS_EXECUTION_ENV": "CloudShell",
+                },
+                http_handler=world3b.handle_http,
+            )
+            rc3b, out3b, err3b = _invoke(
+                self.mod, ["--source", str(run_6gib), "--non-interactive", "--dry-run"], rt3b
+            )
+            self.assertEqual(rc3b, 2)
+            self.assertIn("aws cloudshell", (out3b + err3b).lower())
+            self.assertEqual(rt3b.prompts, [])
 
             # 4. Exactly 5 GiB inside Cloud Shell -> no warning, no prompt
             world4 = FakeCloudTransferWorld()
