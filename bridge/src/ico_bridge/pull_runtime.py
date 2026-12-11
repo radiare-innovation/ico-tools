@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import subprocess
@@ -17,7 +18,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, Mapping, Optional, Protocol, Sequence
+from typing import Any, Dict, Iterator, Mapping, Optional, Protocol, Sequence
 
 
 @dataclass
@@ -76,6 +77,72 @@ class PullRuntime(Protocol):
     ) -> Any: ...
 
 
+class _SubprocessCmdStream:
+    """Streaming binary stdout wrapper over subprocess.Popen with zero disk buffering."""
+
+    def __init__(
+        self,
+        cmd: Sequence[str],
+        *,
+        chunk_size: int = 4 * 1024 * 1024,
+        env: Optional[Mapping[str, str]] = None,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> None:
+        self._chunk_size = max(1, int(chunk_size))
+        self._timeout = timeout
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self.returncode: Optional[int] = None
+        self.stderr: str = ""
+        self._closed = False
+        try:
+            self._proc = subprocess.Popen(
+                list(cmd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=dict(env) if env is not None else None,
+                cwd=cwd,
+            )
+        except FileNotFoundError as exc:
+            self._closed = True
+            self.returncode = 127
+            self.stderr = str(exc)
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self
+
+    def __next__(self) -> bytes:
+        if self._closed or self._proc is None or self._proc.stdout is None:
+            raise StopIteration
+        chunk = self._proc.stdout.read(self._chunk_size)
+        if not chunk:
+            self.close()
+            raise StopIteration
+        return chunk
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._proc is not None:
+            try:
+                if self._proc.stdout is not None:
+                    self._proc.stdout.close()
+                if self._proc.stderr is not None:
+                    self.stderr = self._proc.stderr.read().decode("utf-8", errors="replace")
+                    self._proc.stderr.close()
+                self.returncode = self._proc.wait(timeout=self._timeout)
+            except Exception:
+                self._proc.kill()
+                self.returncode = self._proc.wait()
+
+    def __enter__(self) -> "_SubprocessCmdStream":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
 class DefaultPullRuntime:
     """Production stdlib runtime adapter (zero extra pip dependencies)."""
 
@@ -110,6 +177,23 @@ class DefaultPullRuntime:
             returncode=proc.returncode,
             stdout=proc.stdout or "",
             stderr=proc.stderr or "",
+        )
+
+    def stream_cmd(
+        self,
+        cmd: Sequence[str],
+        *,
+        chunk_size: int = 4 * 1024 * 1024,
+        env: Optional[Mapping[str, str]] = None,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> _SubprocessCmdStream:
+        return _SubprocessCmdStream(
+            cmd,
+            chunk_size=chunk_size,
+            env=env,
+            cwd=cwd,
+            timeout=timeout,
         )
 
     def http_request(
@@ -150,6 +234,15 @@ class DefaultPullRuntime:
     def read_stdin(self) -> str:
         return sys.stdin.read()
 
+    def is_tty(self) -> bool:
+        try:
+            return bool(sys.stdin.isatty())
+        except Exception:
+            return False
+
+    def prompt_secret(self, message: str = "") -> str:
+        return getpass.getpass(message)
+
     def utc_now(self) -> datetime:
         return datetime.now(timezone.utc)
 
@@ -172,6 +265,35 @@ def runtime_read_stdin(runtime: Any) -> str:
     if callable(fn):
         return str(fn())
     return sys.stdin.read()
+
+
+def runtime_is_tty(runtime: Any) -> bool:
+    fn = getattr(runtime, "is_tty", None)
+    if callable(fn):
+        return bool(fn())
+    return False
+
+
+def runtime_prompt_secret(runtime: Any, message: str = "") -> str:
+    fn = getattr(runtime, "prompt_secret", None)
+    if callable(fn):
+        return str(fn(message))
+    return getpass.getpass(message)
+
+
+def runtime_stream_cmd(
+    runtime: Any,
+    cmd: Sequence[str],
+    *,
+    chunk_size: int = 4 * 1024 * 1024,
+    env: Optional[Mapping[str, str]] = None,
+    cwd: Optional[str] = None,
+    timeout: Optional[float] = None,
+) -> Any:
+    fn = getattr(runtime, "stream_cmd", None)
+    if callable(fn):
+        return fn(cmd, chunk_size=chunk_size, env=env, cwd=cwd, timeout=timeout)
+    return _SubprocessCmdStream(cmd, chunk_size=chunk_size, env=env, cwd=cwd, timeout=timeout)
 
 
 def runtime_utc_now(runtime: Any) -> datetime:

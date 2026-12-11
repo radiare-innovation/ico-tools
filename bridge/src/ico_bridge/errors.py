@@ -63,6 +63,12 @@ class PullTransferError(BridgeError):
     exit_code: int = 1
 
 
+class ServerSideRequiredError(BridgeError):
+    """Raised when --require-server-side is set and server-side Put Block From URL is unavailable or blocked."""
+
+    exit_code: int = 2
+
+
 class ReconciliationError(BridgeError):
     """Raised when emitted output fails row-count or tie-out invariants."""
 
