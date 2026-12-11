@@ -1961,14 +1961,43 @@ def _expected_source_md5_b64(
     return None
 
 
+def _requires_streaming_for_checksum(
+    manifest_checksum: Optional[Mapping[str, str]],
+    source_meta: Optional[SourceObjectMeta],
+    source_kind: str,
+    expected_bytes: int,
+) -> bool:
+    """Return True when a cloud object declares sha256 without source sha256_full_object metadata."""
+    if source_kind == "local" or not manifest_checksum or expected_bytes == 0:
+        return False
+    return (
+        manifest_checksum.get("algorithm") == "sha256"
+        and (source_meta is None or source_meta.sha256_full_object is None)
+    )
+
+
 def _server_side_verification_method(
     algo: Optional[str], *, head_supported: bool, md5_verified: bool
 ) -> str:
     if head_supported:
         if algo == "content_md5":
-            return "source_content_md5_and_head_bytes_and_content_md5"
+            return (
+                "source_content_md5_and_head_bytes_and_content_md5"
+                if md5_verified
+                else "source_content_md5_and_head_bytes"
+            )
         if algo in ("sha256_full_object", "sha256_composite", "crc32c"):
-            return f"source_{algo}_and_head_bytes"
+            return (
+                f"source_{algo}_and_head_bytes_and_content_md5"
+                if md5_verified
+                else f"source_{algo}_and_head_bytes"
+            )
+        if algo == "sha256":
+            return (
+                "source_sha256_full_object_and_head_bytes_and_content_md5"
+                if md5_verified
+                else "source_sha256_full_object_and_head_bytes"
+            )
         if algo == "etag":
             return (
                 "source_etag_and_head_bytes_and_content_md5"
@@ -1981,9 +2010,15 @@ def _server_side_verification_method(
             else "source_bytes_and_head_bytes"
         )
     if algo == "content_md5":
-        return "source_content_md5_and_put_block_from_url_md5"
+        return (
+            "source_content_md5_and_put_block_from_url_md5"
+            if md5_verified
+            else "source_content_md5_and_put_block_from_url"
+        )
     if algo in ("sha256_full_object", "sha256_composite", "etag", "crc32c"):
         return f"source_{algo}_and_put_block_from_url"
+    if algo == "sha256":
+        return "source_sha256_full_object_and_put_block_from_url"
     return "source_bytes_and_put_block_from_url"
 
 
@@ -2066,7 +2101,9 @@ def _transfer_single_file(
                                 "verification_method": "head_bytes_and_content_md5",
                                 "verified": True,
                             }
-                elif expected_md5_b64 is not None:
+                elif expected_md5_b64 is not None and not _requires_streaming_for_checksum(
+                    manifest_checksum, source_meta, source_kind, expected_bytes
+                ):
                     if remote_md5 is not None and remote_md5 == expected_md5_b64:
                         return {
                             "path": rel_path,
@@ -2132,7 +2169,9 @@ def _transfer_single_file(
         )
         client.put_blob(rel_path, b"", content_type=content_type)
         transport_used = "put_blob_empty"
-    elif copy_source_url_provider is not None:
+    elif copy_source_url_provider is not None and not _requires_streaming_for_checksum(
+        manifest_checksum, source_meta, source_kind, expected_bytes
+    ):
         # 3a. Server-side copy via chunked Put Block From URL + Put Block List (zero Cloud Shell disk)
         copy_source_url = copy_source_url_provider()
         if copy_source_url is None:
@@ -2185,14 +2224,21 @@ def _transfer_single_file(
                     f"ERROR: Post-copy Content-Length mismatch for {rel_path}: "
                     f"expected {expected_bytes}, target reported {post_bytes}.",
                 )
-            if expected_md5_b64 is not None and post_md5 is not None and post_md5 != expected_md5_b64:
-                raise _CliExit(
-                    1,
-                    f"ERROR: Post-copy Content-MD5 mismatch for {rel_path}: "
-                    f"expected {expected_md5_b64}, target reported {post_md5}.",
-                )
-            target_md5 = post_md5 if post_md5 is not None else expected_md5_b64
-            md5_verified = expected_md5_b64 is not None and target_md5 == expected_md5_b64
+            if expected_md5_b64 is not None:
+                if post_md5 is None:
+                    raise _CliExit(
+                        1,
+                        f"ERROR: Post-copy HEAD verification failed for {rel_path}: "
+                        f"target omitted Content-MD5 (expected {expected_md5_b64}).",
+                    )
+                if post_md5 != expected_md5_b64:
+                    raise _CliExit(
+                        1,
+                        f"ERROR: Post-copy Content-MD5 mismatch for {rel_path}: "
+                        f"expected {expected_md5_b64}, target reported {post_md5}.",
+                    )
+            target_md5 = post_md5
+            md5_verified = expected_md5_b64 is not None and post_md5 == expected_md5_b64
             verification_method = _server_side_verification_method(
                 algo, head_supported=True, md5_verified=md5_verified
             )
@@ -2400,6 +2446,7 @@ def execute_transfer(
     # Pre-flight source existence, declared byte size, and cloud metadata checksum validation
     dataset_files = validated["dataset_files"]
     source_metas: Dict[str, SourceObjectMeta] = {}
+    streaming_checksum_paths: set = set()
     for entry in dataset_files:
         meta = source_adapter.stat_object(entry["path"])
         if meta.size != entry["bytes"]:
@@ -2411,7 +2458,19 @@ def execute_transfer(
         _verify_source_metadata_checksum(
             entry["path"], entry["checksum"], meta, source_adapter.source_kind
         )
+        if _requires_streaming_for_checksum(
+            entry["checksum"], meta, source_adapter.source_kind, entry["bytes"]
+        ):
+            streaming_checksum_paths.add(entry["path"])
         source_metas[entry["path"]] = meta
+
+    if args.require_server_side and streaming_checksum_paths:
+        raise _CliExit(
+            2,
+            "ERROR: --require-server-side is set, but server-side copy cannot verify "
+            "manifest sha256 checksum without source sha256_full_object metadata for: "
+            f"{', '.join(sorted(streaming_checksum_paths))}.",
+        )
 
     auxiliary_sizes: Dict[str, int] = {}
     for aux_path in validated["auxiliary_paths"]:
@@ -2429,7 +2488,15 @@ def execute_transfer(
     )
     client.probe_head_capability()
     sas_perm_mode = "rcw" if client.head_supported else "cw"
-    resolved_transport = "put_block_from_url" if use_server_side else "stream_put_block"
+    if not use_server_side:
+        resolved_transport = "stream_put_block"
+    elif streaming_checksum_paths:
+        has_server_side_files = any(
+            e["bytes"] > 0 and e["path"] not in streaming_checksum_paths for e in dataset_files
+        ) or any(sz > 0 for sz in auxiliary_sizes.values())
+        resolved_transport = "mixed" if has_server_side_files else "stream_put_block"
+    else:
+        resolved_transport = "put_block_from_url"
     total_dataset_bytes = sum(e["bytes"] for e in dataset_files)
     total_aux_bytes = sum(auxiliary_sizes.values())
     total_data_bytes = total_dataset_bytes + total_aux_bytes
@@ -2440,6 +2507,15 @@ def execute_transfer(
             total_bytes=total_data_bytes, args=args, rt=rt, logger=logger
         )
         cloud_shell_guard_checked = True
+    elif streaming_checksum_paths:
+        streaming_checksum_bytes = sum(
+            e["bytes"] for e in dataset_files if e["path"] in streaming_checksum_paths
+        )
+        _check_cloud_shell_streaming_guard(
+            total_bytes=streaming_checksum_bytes, args=args, rt=rt, logger=logger
+        )
+        if streaming_checksum_bytes > CLOUD_SHELL_STREAM_WARN_BYTES:
+            cloud_shell_guard_checked = True
 
     if args.dry_run:
         logger.info(
@@ -2466,7 +2542,7 @@ def execute_transfer(
         chunk_provider = lambda p=rel_path, sz=expected_bytes: source_adapter.iter_chunks(
             p, block_size_bytes, expected_size=sz
         )
-        if use_server_side:
+        if use_server_side and rel_path not in streaming_checksum_paths:
             try:
                 return _transfer_single_file(
                     client=client,
@@ -2499,6 +2575,11 @@ def execute_transfer(
                         total_bytes=total_data_bytes, args=args, rt=rt, logger=logger
                     )
                     cloud_shell_guard_checked = True
+        elif use_server_side and rel_path in streaming_checksum_paths:
+            logger.info(
+                f"INFO: Routing {rel_path} to zero-disk in-memory streaming Put Block "
+                "to verify manifest sha256 checksum (source metadata lacks sha256_full_object)."
+            )
         return _transfer_single_file(
             client=client,
             rel_path=rel_path,

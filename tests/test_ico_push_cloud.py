@@ -170,6 +170,7 @@ class FakeCloudTransferWorld:
         *,
         target_base_url: str = SYNTH_TARGET_BASE,
         allow_target_head: bool = True,
+        omit_target_head_md5: bool = False,
         block_server_side_copy: bool = False,
         copy_block_error_status: int = 403,
         copy_block_error_code: str = "CannotVerifyCopySource",
@@ -180,6 +181,7 @@ class FakeCloudTransferWorld:
     ) -> None:
         self.target_base_url = target_base_url.rstrip("/")
         self.allow_target_head = allow_target_head
+        self.omit_target_head_md5 = omit_target_head_md5
         self.block_server_side_copy = block_server_side_copy
         self.copy_block_error_status = copy_block_error_status
         self.copy_block_error_code = copy_block_error_code
@@ -349,7 +351,7 @@ class FakeCloudTransferWorld:
             if rel not in self.target_blobs:
                 return HttpResponse(404, b"", {"x-ms-error-code": "BlobNotFound"})
             rh = {"Content-Length": str(len(self.target_blobs[rel]))}
-            if self.target_blob_md5.get(rel):
+            if not self.omit_target_head_md5 and self.target_blob_md5.get(rel):
                 rh["Content-MD5"] = str(self.target_blob_md5[rel])
             return HttpResponse(200, b"", rh)
 
@@ -1192,6 +1194,191 @@ class IcoPushMetadataVerificationAndResumeTest(unittest.TestCase):
             world.target_blob_md5[f"{dst_prefix}/datasets/usage_actual/2025-01/part-no-md5.parquet"],
             _b64_md5(p_no_md5),
         )
+
+    def test_rcw_post_copy_head_missing_content_md5_hard_fails_without_receipt(self) -> None:
+        """Under rcw, post-copy HEAD omitting Content-MD5 when expected must fail exit 1 with no receipt."""
+        payload = b"azure-post-copy-head-missing-md5-payload"
+        manifest = _build_storage_manifest(
+            hyperscaler="azure",
+            run_id=SYNTH_AZ_RUN_ID,
+            destination_uri=SYNTH_AZ_SOURCE_RUN_URI,
+            dataset_files=[
+                {
+                    "dataset": "usage_actual",
+                    "path": "datasets/usage_actual/2025-01/part-0000.parquet",
+                    "period": "2025-01",
+                    "bytes": len(payload),
+                    "row_count": 3,
+                    "checksum": {"algorithm": "content_md5", "value": _b64_md5(payload)},
+                }
+            ],
+            auxiliary_artifacts=(),
+        )
+        src_prefix = f"ico-staging/exports/{SYNTH_AZ_RUN_ID}"
+        dst_prefix = f"azure/{SYNTH_AZ_RUN_ID}"
+
+        world = FakeCloudTransferWorld(allow_target_head=True, omit_target_head_md5=True)
+        world.add_az_blob(f"{src_prefix}/manifest.json", json.dumps(manifest).encode("utf-8"))
+        world.add_az_blob(
+            f"{src_prefix}/datasets/usage_actual/2025-01/part-0000.parquet",
+            payload,
+            content_md5=_b64_md5(payload),
+        )
+
+        rt = FakeRuntime(
+            env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS},
+            cmd_handler=world.handle_cmd,
+            http_handler=world.handle_http,
+        )
+        rc, _, stderr = _invoke(self.mod, ["--source", SYNTH_AZ_SOURCE_RUN_URI], rt)
+        self.assertEqual(rc, 1)
+        self.assertIn("content-md5", stderr.lower())
+        self.assertNotIn(f"{dst_prefix}/transfer_receipt.json", world.target_blobs)
+
+        # Direct invariant check: _server_side_verification_method never claims *_and_content_md5
+        # when md5_verified=False, and cw mode never claims head_bytes_and_content_md5.
+        for algo in ("content_md5", "etag", "sha256_full_object", None):
+            method_rcw_unverified = self.mod._server_side_verification_method(
+                algo, head_supported=True, md5_verified=False
+            )
+            self.assertNotIn("and_content_md5", method_rcw_unverified)
+            method_cw = self.mod._server_side_verification_method(
+                algo, head_supported=False, md5_verified=(algo == "content_md5")
+            )
+            self.assertNotIn("head_bytes", method_cw)
+
+    def test_cloud_manifest_sha256_without_source_sha256_full_object_streams_or_fails_require_server_side(
+        self,
+    ) -> None:
+        """Declared sha256 without source sha256_full_object must stream-verify (or exit 2 if --require-server-side)."""
+        payload = b"s3-sha256-streaming-verification-payload-0123456789"
+        valid_sha256 = hashlib.sha256(payload).hexdigest()
+        wrong_sha256 = hashlib.sha256(b"different-bytes-for-mismatch").hexdigest()
+        rel_path = "datasets/usage_actual/2025-01/part-0000.parquet"
+        dst_prefix = f"aws/{SYNTH_S3_RUN_ID}"
+
+        def _make_world(declared_sha256: str) -> FakeCloudTransferWorld:
+            manifest = _build_storage_manifest(
+                hyperscaler="aws",
+                run_id=SYNTH_S3_RUN_ID,
+                destination_uri=SYNTH_S3_SOURCE_URI,
+                dataset_files=[
+                    {
+                        "dataset": "usage_actual",
+                        "path": rel_path,
+                        "period": "2025-01",
+                        "bytes": len(payload),
+                        "row_count": 4,
+                        "checksum": {"algorithm": "sha256", "value": declared_sha256},
+                    }
+                ],
+                auxiliary_artifacts=(),
+            )
+            w = FakeCloudTransferWorld(allow_target_head=True)
+            w.add_s3_object(
+                SYNTH_S3_BUCKET,
+                f"{SYNTH_S3_PREFIX}/manifest.json",
+                json.dumps(manifest).encode("utf-8"),
+            )
+            # Source S3 object has NO ChecksumSHA256 / sha256_full_object metadata
+            w.add_s3_object(
+                SYNTH_S3_BUCKET,
+                f"{SYNTH_S3_PREFIX}/{rel_path}",
+                payload,
+            )
+            return w
+
+        # 1. Default mode with valid sha256 -> routes to streaming, verifies SHA-256, succeeds exit 0
+        world_ok = _make_world(valid_sha256)
+        rt_ok = FakeRuntime(
+            env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS},
+            cmd_handler=world_ok.handle_cmd,
+            stream_cmd_handler=world_ok.handle_stream_cmd,
+            http_handler=world_ok.handle_http,
+        )
+        rc_ok, _, stderr_ok = _invoke(self.mod, ["--source", SYNTH_S3_SOURCE_URI], rt_ok)
+        self.assertEqual(rc_ok, 0, f"stderr={stderr_ok}")
+        block_from_url_ops = [op for op in world_ok.target_operations if op[2] == "block_from_url"]
+        self.assertEqual(block_from_url_ops, [])
+        receipt = json.loads(world_ok.target_blobs[f"{dst_prefix}/transfer_receipt.json"].decode("utf-8"))
+        by_path = {f["path"]: f for f in receipt["files"]}
+        self.assertEqual(by_path[rel_path]["transport"], "stream_put_block")
+        self.assertEqual(by_path[rel_path]["computed_sha256"], valid_sha256)
+        self.assertEqual(by_path[rel_path]["verification_method"], "stream_sha256_and_head_content_md5")
+        self.assertTrue(by_path[rel_path]["verified"])
+
+        # 2. Default mode with mismatched sha256 -> streams, detects mismatch, fails exit 1, no receipt
+        world_bad = _make_world(wrong_sha256)
+        rt_bad = FakeRuntime(
+            env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS},
+            cmd_handler=world_bad.handle_cmd,
+            stream_cmd_handler=world_bad.handle_stream_cmd,
+            http_handler=world_bad.handle_http,
+        )
+        rc_bad, _, stderr_bad = _invoke(self.mod, ["--source", SYNTH_S3_SOURCE_URI], rt_bad)
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("sha256", stderr_bad.lower())
+        self.assertNotIn(f"{dst_prefix}/{rel_path}", world_bad.target_blobs)
+        self.assertNotIn(f"{dst_prefix}/transfer_receipt.json", world_bad.target_blobs)
+
+        # 3. --require-server-side -> hard fails exit 2 before any target PUT, no receipt
+        world_req = _make_world(valid_sha256)
+        rt_req = FakeRuntime(
+            env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS},
+            cmd_handler=world_req.handle_cmd,
+            stream_cmd_handler=world_req.handle_stream_cmd,
+            http_handler=world_req.handle_http,
+        )
+        rc_req, _, stderr_req = _invoke(
+            self.mod, ["--source", SYNTH_S3_SOURCE_URI, "--require-server-side"], rt_req
+        )
+        self.assertEqual(rc_req, 2)
+        self.assertIn("sha256", stderr_req.lower())
+        self.assertEqual(world_req.target_blobs, {})
+        self.assertEqual(world_req.target_operations, [])
+
+        # 4. Cloud Shell > 5 GiB guard triggers when sha256 streaming fallback exceeds 5 GiB
+        big_size = 6 * 1024 * 1024 * 1024
+        manifest_big = _build_storage_manifest(
+            hyperscaler="aws",
+            run_id=SYNTH_S3_RUN_ID,
+            destination_uri=SYNTH_S3_SOURCE_URI,
+            dataset_files=[
+                {
+                    "dataset": "usage_actual",
+                    "path": rel_path,
+                    "period": "2025-01",
+                    "bytes": big_size,
+                    "row_count": 1000,
+                    "checksum": {"algorithm": "sha256", "value": valid_sha256},
+                }
+            ],
+            auxiliary_artifacts=(),
+        )
+        world_big = FakeCloudTransferWorld(allow_target_head=True)
+        world_big.add_s3_object(
+            SYNTH_S3_BUCKET,
+            f"{SYNTH_S3_PREFIX}/manifest.json",
+            json.dumps(manifest_big).encode("utf-8"),
+        )
+        world_big.add_s3_object(
+            SYNTH_S3_BUCKET,
+            f"{SYNTH_S3_PREFIX}/{rel_path}",
+            payload,
+            override_content_length=big_size,
+        )
+        rt_big = FakeRuntime(
+            env={"ICO_TARGET_SAS_URL": SYNTH_TARGET_SAS, "AWS_CLOUDSHELL": "1"},
+            tty=True,
+            prompt_responses=["n"],
+            cmd_handler=world_big.handle_cmd,
+            stream_cmd_handler=world_big.handle_stream_cmd,
+            http_handler=world_big.handle_http,
+        )
+        rc_big, _, stderr_big = _invoke(self.mod, ["--source", SYNTH_S3_SOURCE_URI], rt_big)
+        self.assertEqual(rc_big, 2)
+        self.assertIn("cloudshell", stderr_big.lower())
+        self.assertNotIn(f"{dst_prefix}/transfer_receipt.json", world_big.target_blobs)
 
 
 class IcoPushFallbackAndRequireServerSideTest(unittest.TestCase):
