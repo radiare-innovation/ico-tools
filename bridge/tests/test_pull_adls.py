@@ -1587,3 +1587,35 @@ def test_pull_adls_subprocess_help_and_target_sig_refusal() -> None:
     assert bad.returncode == 2
     assert secret not in bad.stdout
     assert secret not in bad.stderr
+
+
+def test_pull_adls_post_copy_head_missing_content_md5_fails_exit_1_without_receipt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    objects = _make_azure_source_run(tmp_path)
+    src_base = "https://customersrc.blob.core.windows.net/billing/run-synthetic-001"
+    src_sas = f"{src_base}?sv=2022-11-02&sp=rl&sig=HeadMd5CheckSig001"
+    run_prefix = "azure/run-synthetic-001"
+
+    server = FakeAdlsTargetServer(
+        source_url_resolver=lambda u: objects.get(u.split("?", 1)[0][len(src_base) + 1 :])
+    )
+
+    def handle_http(call: FakeHttpCall) -> FakeHttpResponse:
+        if call.url.startswith(src_base + "/"):
+            return FakeHttpResponse(status=200, body=objects[call.url.split("?", 1)[0][len(src_base) + 1 :]])
+        resp = server.handle(call)
+        # Strip Content-MD5 from post-copy HEAD responses to simulate missing target MD5.
+        if call.method == "HEAD" and resp.status == 200:
+            resp.headers.pop("Content-MD5", None)
+        return resp
+
+    rt = FakeAdlsPullRuntime(
+        http_handler=handle_http,
+        env={"ICO_SOURCE_SAS_URL": src_sas, "ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+    )
+    rc = cli_main(["pull"], runtime=rt)
+    io = capsys.readouterr()
+    assert rc == 1
+    assert "content-md5" in io.err.lower()
+    assert f"{run_prefix}/transfer_receipt.json" not in server.blobs

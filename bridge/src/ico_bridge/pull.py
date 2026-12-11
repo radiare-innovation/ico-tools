@@ -671,16 +671,21 @@ def _upload_server_side_to_adls(
                 f"Post-copy Content-Length mismatch for {rel_path}: "
                 f"expected {expected_bytes}, target reported {post.content_length}."
             )
-        if known_md5_b64 is not None and post.content_md5 is not None and post.content_md5 != known_md5_b64:
-            raise BridgeIntegrityError(
-                f"Post-copy Content-MD5 mismatch for {rel_path}: "
-                f"expected {known_md5_b64}, target reported {post.content_md5}."
-            )
-        if post.content_md5 is not None:
-            target_md5 = post.content_md5
+        if known_md5_b64 is not None:
+            if post.content_md5 is None:
+                raise BridgeIntegrityError(
+                    f"Post-copy HEAD verification failed for {rel_path}: "
+                    f"target omitted Content-MD5 (expected {known_md5_b64})."
+                )
+            if post.content_md5 != known_md5_b64:
+                raise BridgeIntegrityError(
+                    f"Post-copy Content-MD5 mismatch for {rel_path}: "
+                    f"expected {known_md5_b64}, target reported {post.content_md5}."
+                )
+        target_md5 = post.content_md5
         verification_method = (
             "server_side_copy+head_bytes_and_content_md5"
-            if known_md5_b64 is not None
+            if known_md5_b64 is not None and post.content_md5 == known_md5_b64
             else "server_side_copy+head_bytes"
         )
     else:
