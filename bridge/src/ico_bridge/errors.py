@@ -39,6 +39,12 @@ class ChannelPartnerGateError(BridgeError):
     exit_code: int = 2
 
 
+class PartialManifestGateError(BridgeError):
+    """Raised when a pull manifest has status 'partial' without --allow-partial."""
+
+    exit_code: int = 2
+
+
 class UnsupportedHyperscalerError(BridgeError):
     """Raised when no bridge handler is registered for the manifest's hyperscaler."""
 
@@ -47,6 +53,12 @@ class UnsupportedHyperscalerError(BridgeError):
 
 class BridgeIntegrityError(BridgeError):
     """Raised when an enumerated file is missing, unreadable, or fails byte/sha256 checks."""
+
+    exit_code: int = 1
+
+
+class PullTransferError(BridgeError):
+    """Raised when an operator pull encounters a source auth, network, or transfer failure."""
 
     exit_code: int = 1
 
