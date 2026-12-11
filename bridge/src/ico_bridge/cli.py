@@ -32,7 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Subcommands:\n"
             "  ico-bridge pull --help   Pull a verified v2 run from AWS S3, GCP GCS, "
-            "or Azure Blob to a local directory."
+            "or Azure Blob to a local directory or ADLS Gen2 landing zone."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -96,7 +96,8 @@ def build_pull_parser() -> argparse.ArgumentParser:
         prog="ico-bridge pull",
         description=(
             "Pull a verified ico-tools v2 extraction run from temporary read-only "
-            "AWS S3, GCP GCS, or Azure Blob storage to a local directory."
+            "AWS S3, GCP GCS, or Azure Blob storage to a local directory or directly "
+            "into Intellibold's ADLS Gen2 landing zone."
         ),
     )
     parser.add_argument(
@@ -109,8 +110,63 @@ def build_pull_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dest-dir",
-        required=True,
-        help="Local destination directory where the verified run and transfer_receipt.json are written.",
+        default=None,
+        help=(
+            "Local destination directory where the verified run and transfer_receipt.json "
+            "are written (mutually exclusive with ADLS Gen2 --target-sas-* flags)."
+        ),
+    )
+    parser.add_argument(
+        "--target-sas-file",
+        default=None,
+        help=(
+            "Path to a file containing Intellibold's target ADLS Gen2 SAS URL, or '-' for stdin "
+            "(mutually exclusive with --dest-dir; alternative: ICO_TARGET_SAS_URL or hidden TTY prompt)."
+        ),
+    )
+    parser.add_argument(
+        "--target-sas-env",
+        default=None,
+        help=(
+            "Environment variable name holding Intellibold's target ADLS Gen2 SAS URL "
+            "(default: ICO_TARGET_SAS_URL; mutually exclusive with --dest-dir)."
+        ),
+    )
+    parser.add_argument(
+        "--require-server-side",
+        action="store_true",
+        default=False,
+        help=(
+            "Hard-fail (exit 2) if server-side Azure Put Block From URL is unavailable or "
+            "blocked instead of falling back to bounded-RAM in-memory streaming."
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help=(
+            "Validate manifest, policy gates, source accessibility, resolved transport, and "
+            "target connectivity without uploading data or writing transfer_receipt.json."
+        ),
+    )
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        default=False,
+        help="Disable interactive hidden TTY prompts; fail fast with exit 2 when input is required.",
+    )
+    parser.add_argument(
+        "--block-size-mb",
+        type=int,
+        default=8,
+        help="Chunk/block size in MiB for Put Block / Put Block From URL staging (1-100; default 8).",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=4,
+        help="Maximum transient HTTP retry attempts per request (default 4).",
     )
     parser.add_argument(
         "--aws-role-arn",
@@ -195,7 +251,14 @@ def _main_pull(pull_args: List[str], *, runtime: Optional[Any] = None) -> int:
 
     options = PullOptions(
         source=ns.source,
-        dest_dir=Path(ns.dest_dir),
+        dest_dir=Path(ns.dest_dir) if ns.dest_dir else None,
+        target_sas_file=ns.target_sas_file,
+        target_sas_env=ns.target_sas_env,
+        require_server_side=ns.require_server_side,
+        dry_run=ns.dry_run,
+        non_interactive=ns.non_interactive,
+        block_size_mb=ns.block_size_mb,
+        max_retries=ns.max_retries,
         aws_role_arn=ns.aws_role_arn,
         aws_external_id=ns.aws_external_id,
         aws_profile=ns.aws_profile,
@@ -218,12 +281,26 @@ def _main_pull(pull_args: List[str], *, runtime: Optional[Any] = None) -> int:
         print(f"ERROR: {sanitize_text(str(exc))}", file=sys.stderr)
         return exc.exit_code
 
+    if result.dry_run:
+        print(
+            sanitize_text(
+                f"ico-bridge pull dry-run ok: hyperscaler={result.hyperscaler} "
+                f"run_id={result.run_id} target={result.destination_uri} "
+                f"transport={result.transport} sas_mode={result.sas_mode}"
+            )
+        )
+        return 0
+
     totals = result.receipt.get("totals", {})
+    receipt_loc = str(result.receipt_path) if result.receipt_path is not None else "transfer_receipt.json"
     print(
-        f"ico-bridge pull complete: hyperscaler={result.hyperscaler} "
-        f"run_id={result.run_id} files={totals.get('total_files', 0)} "
-        f"skipped={totals.get('skipped_verified_files', 0)} "
-        f"receipt={result.receipt_path}"
+        sanitize_text(
+            f"ico-bridge pull complete: hyperscaler={result.hyperscaler} "
+            f"run_id={result.run_id} destination={result.destination_uri} "
+            f"files={totals.get('total_files', 0)} "
+            f"skipped={totals.get('skipped_verified_files', 0)} "
+            f"receipt={receipt_loc}"
+        )
     )
     return 0
 
