@@ -1517,6 +1517,239 @@ class AwsS3SourceAdapter(SourceAdapter):
             )
 
 
+class GcsSourceAdapter(SourceAdapter):
+    """Read-only adapter for Customer BYO GCP GCS runs using gcloud storage CLI (zero static keys)."""
+
+    source_kind = "gcp_gcs"
+
+    def __init__(
+        self,
+        source_uri: str,
+        *,
+        args: argparse.Namespace,
+        rt: Any,
+        logger: _Logger,
+    ) -> None:
+        cleaned = source_uri.strip()
+        rest = cleaned[5:]  # strip "gs://"
+        if not rest or rest.startswith("/"):
+            raise _CliExit(
+                2,
+                f"ERROR: Invalid GCP GCS --source URI ({cleaned!r}); expected gs://<bucket>/<prefix>.",
+            )
+        if "?" in rest or "#" in rest:
+            raise _CliExit(
+                2,
+                "ERROR: Invalid GCP GCS --source URI: query or fragment characters are not allowed.",
+            )
+        if "/" in rest:
+            bucket, prefix = rest.split("/", 1)
+        else:
+            bucket, prefix = rest, ""
+        bucket = bucket.strip()
+        prefix = prefix.strip("/")
+        if prefix == "manifest.json":
+            prefix = ""
+        elif prefix.endswith("/manifest.json"):
+            prefix = prefix[: -len("/manifest.json")]
+        if not bucket or any(ch.isspace() for ch in bucket):
+            raise _CliExit(
+                2,
+                f"ERROR: Invalid GCP GCS bucket name in --source ({cleaned!r}).",
+            )
+        raw_sign_sa = getattr(args, "gcs_sign_sa", None)
+        if raw_sign_sa is not None:
+            raw_sign_sa = raw_sign_sa.strip()
+            if not raw_sign_sa or any(ch.isspace() for ch in raw_sign_sa):
+                raise _CliExit(
+                    2,
+                    "ERROR: --gcs-sign-sa must be a non-empty service account email (e.g. <GCS_SIGNING_SA>).",
+                )
+        self.bucket = bucket
+        self.run_prefix = prefix
+        self.rt = rt
+        self.logger = logger
+        self.gcs_sign_sa: Optional[str] = raw_sign_sa
+        self.supports_server_side_copy = bool(self.gcs_sign_sa)
+        self.expiry_minutes: int = int(args.source_url_expiry_minutes)
+        self.source_uri = (
+            f"gs://{self.bucket}/{self.run_prefix}" if self.run_prefix else f"gs://{self.bucket}"
+        )
+
+    def _object_uri(self, rel_path: str) -> str:
+        rel_clean = rel_path.lstrip("/")
+        if self.run_prefix:
+            return f"gs://{self.bucket}/{self.run_prefix}/{rel_clean}"
+        return f"gs://{self.bucket}/{rel_clean}"
+
+    def read_manifest_bytes(self) -> bytes:
+        gs_uri = self._object_uri("manifest.json")
+        cmd = ["gcloud", "storage", "cat", gs_uri]
+        buf = bytearray()
+        with self.rt.stream_cmd(cmd, chunk_size=1024 * 1024) as stream:
+            for chunk in stream:
+                if chunk:
+                    buf.extend(chunk)
+        if stream.returncode != 0:
+            err = self.logger.sanitize((stream.stderr or "").strip())
+            raise _CliExit(
+                2,
+                f"ERROR: Failed to read manifest.json from {gs_uri} "
+                f"(gcloud exit {stream.returncode}{': ' + err if err else ''}).",
+            )
+        return bytes(buf)
+
+    def stat_object(self, rel_path: str) -> SourceObjectMeta:
+        gs_uri = self._object_uri(rel_path)
+        cmd = ["gcloud", "storage", "objects", "describe", gs_uri, "--format=json"]
+        res = self.rt.run_cmd(cmd)
+        if res.returncode != 0:
+            err = self.logger.sanitize((res.stderr or res.stdout or "").strip())
+            raise _CliExit(
+                1,
+                f"ERROR: Source GCS object not accessible at {gs_uri} "
+                f"(gcloud exit {res.returncode}{': ' + err if err else ''}).",
+            )
+        try:
+            parsed = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            raise _CliExit(
+                1,
+                f"ERROR: Invalid JSON returned by gcloud storage objects describe for {rel_path}: {exc}",
+            )
+        if isinstance(parsed, list):
+            if len(parsed) != 1 or not isinstance(parsed[0], dict):
+                raise _CliExit(
+                    1,
+                    f"ERROR: Unexpected JSON list returned by gcloud storage objects describe for {rel_path}.",
+                )
+            data: Dict[str, Any] = parsed[0]
+        elif isinstance(parsed, dict):
+            data = parsed
+        else:
+            raise _CliExit(
+                1,
+                f"ERROR: Unexpected JSON type returned by gcloud storage objects describe for {rel_path}.",
+            )
+        meta_obj = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        raw_size = data.get("size")
+        if raw_size is None:
+            raw_size = meta_obj.get("size")
+        if raw_size is None:
+            raise _CliExit(
+                1,
+                f"ERROR: gcloud storage objects describe missing size for {gs_uri}.",
+            )
+        try:
+            size = int(raw_size)
+        except (TypeError, ValueError) as exc:
+            raise _CliExit(
+                1,
+                f"ERROR: Invalid size returned by gcloud storage objects describe for {gs_uri}: {exc}",
+            )
+
+        raw_md5 = (
+            data.get("md5_hash")
+            or data.get("md5Hash")
+            or meta_obj.get("md5_hash")
+            or meta_obj.get("md5Hash")
+        )
+        content_md5 = str(raw_md5).strip() if isinstance(raw_md5, str) and raw_md5.strip() else None
+
+        raw_crc = (
+            data.get("crc32c_hash")
+            or data.get("crc32c")
+            or meta_obj.get("crc32c_hash")
+            or meta_obj.get("crc32c")
+        )
+        crc32c = str(raw_crc).strip() if isinstance(raw_crc, str) and raw_crc.strip() else None
+
+        return SourceObjectMeta(
+            size=size,
+            content_md5=content_md5,
+            crc32c=crc32c,
+        )
+
+    def get_copy_source_url(self, rel_path: str) -> Optional[str]:
+        if not self.gcs_sign_sa:
+            return None
+        gs_uri = self._object_uri(rel_path)
+        cmd = [
+            "gcloud",
+            "storage",
+            "sign-url",
+            gs_uri,
+            f"--impersonate-service-account={self.gcs_sign_sa}",
+            f"--duration={self.expiry_minutes}m",
+            "--http-verb=GET",
+            "--format=json",
+        ]
+        res = self.rt.run_cmd(cmd)
+        if res.returncode != 0:
+            err = self.logger.sanitize((res.stderr or res.stdout or "").strip())
+            raise _ServerSideCopyError(
+                f"gcloud storage sign-url failed for {gs_uri} "
+                f"(exit {res.returncode}{': ' + err if err else ''})."
+            )
+        signed_url = _extract_gcs_signed_url(res.stdout)
+        if not signed_url:
+            raise _ServerSideCopyError(
+                f"gcloud storage sign-url did not return a signed URL for {gs_uri}."
+            )
+        _register_url_secrets(signed_url, self.logger)
+        parts = urllib.parse.urlsplit(signed_url)
+        if parts.scheme.lower() != "https" or not parts.netloc:
+            raise _ServerSideCopyError(
+                f"gcloud storage sign-url did not return a valid https:// URL for {gs_uri}."
+            )
+        return signed_url
+
+    def iter_chunks(
+        self, rel_path: str, chunk_size: int, *, expected_size: Optional[int] = None
+    ) -> Iterator[bytes]:
+        del expected_size
+        gs_uri = self._object_uri(rel_path)
+        cmd = ["gcloud", "storage", "cat", gs_uri]
+        with self.rt.stream_cmd(cmd, chunk_size=chunk_size) as stream:
+            for chunk in stream:
+                if chunk:
+                    yield chunk
+        if stream.returncode != 0:
+            err = self.logger.sanitize((stream.stderr or "").strip())
+            raise _CliExit(
+                1,
+                f"ERROR: Streaming download failed for {gs_uri} "
+                f"(gcloud exit {stream.returncode}{': ' + err if err else ''}).",
+            )
+
+
+def _extract_gcs_signed_url(raw_stdout: str) -> Optional[str]:
+    """Extract the signed HTTPS URL from gcloud storage sign-url JSON (or text) output."""
+    text = (raw_stdout or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        parsed = parsed[0]
+    if isinstance(parsed, dict):
+        for key in ("signed_url", "signedUrl", "url"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("https://"):
+            return stripped
+        if stripped.startswith("signed_url:"):
+            candidate = stripped.split(":", 1)[1].strip()
+            if candidate.startswith("https://"):
+                return candidate
+    return None
+
+
 def create_source_adapter(
     source_arg: str,
     *,
@@ -1524,22 +1757,19 @@ def create_source_adapter(
     rt: Any,
     logger: _Logger,
 ) -> SourceAdapter:
-    """Create the appropriate source adapter for --source (Local, Azure Blob, AWS S3; GCS seam for #10)."""
+    """Create the appropriate source adapter for --source (Local, Azure Blob, AWS S3, or GCP GCS)."""
     cleaned = source_arg.strip()
     lowered = cleaned.lower()
     if lowered.startswith("https://"):
         return AzureBlobSourceAdapter(cleaned, args=args, rt=rt, logger=logger)
     if lowered.startswith("s3://"):
         return AwsS3SourceAdapter(cleaned, args=args, rt=rt, logger=logger)
+    if lowered.startswith("gs://"):
+        return GcsSourceAdapter(cleaned, args=args, rt=rt, logger=logger)
     if lowered.startswith("http://"):
         raise _CliExit(
             2,
             f"ERROR: Remote cloud storage source ({redact_url(cleaned)}) must use https:// (HTTPS-only contract).",
-        )
-    if lowered.startswith("gs://"):
-        raise _CliExit(
-            2,
-            f"ERROR: GCS source ({redact_url(cleaned)}) is not yet supported in this version.",
         )
     return LocalSourceAdapter(cleaned)
 
@@ -2747,8 +2977,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--source",
         help=(
             "Source v2 run location: local direct-mode directory, Azure Blob URL "
-            "(https://<account>.blob.core.windows.net/<container>/<prefix>), or AWS S3 URI "
-            "(s3://<bucket>/<prefix>)."
+            "(https://<account>.blob.core.windows.net/<container>/<prefix>), AWS S3 URI "
+            "(s3://<bucket>/<prefix>), or GCP GCS URI (gs://<bucket>/<prefix>)."
         ),
     )
     parser.add_argument(
@@ -2830,6 +3060,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--aws-region",
         help="Optional AWS region for s3:// sources (uses AWS CLI default/env region when omitted).",
+    )
+    parser.add_argument(
+        "--gcs-sign-sa",
+        help=(
+            "Optional GCP service account email (<GCS_SIGNING_SA>) for keyless V4 signed GET URLs "
+            "via gcloud storage sign-url --impersonate-service-account (enables server-side copy "
+            "from gs:// sources; when omitted, streams in-memory via gcloud storage cat)."
+        ),
     )
     parser.add_argument(
         "--max-retries",

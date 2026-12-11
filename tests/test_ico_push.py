@@ -1018,7 +1018,7 @@ class IcoPushResumeFallbackDryRunAndSmokeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             for uri in (
-                "gs://example-bucket/run-1",
+                "ftp://example-bucket/run-1",
                 "http://examplestorage.blob.core.windows.net/landing/run-1",
                 "https://example.com/not-azure-blob/run-1",
             ):
