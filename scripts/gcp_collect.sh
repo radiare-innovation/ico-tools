@@ -3566,23 +3566,80 @@ def _run(
         "",
     ]
     if effective_mode == "storage" and dest_ctx is not None:
+        run_prefix = f"{dest_ctx['prefix'].strip('/')}/{run_id}".lstrip("/")
+        cel_cond = (
+            f'expression=resource.name.startsWith("projects/_/buckets/{dest_ctx["bucket"]}/objects/{run_prefix}/"),'
+            f"title=ico-pull-{run_id},description=Temporary read-only ICO pull grant"
+        )
         handoff_lines += [
-            "1. Server-side / high-throughput transfer (never via Cloud Shell 5 GB $HOME):",
-            "   # Option A — Copy to another GCS bucket or local workstation:",
-            f'   gcloud storage cp -r "{dest_run_uri}" "<TARGET_URI_OR_LOCAL_DIR>"',
+            "Option 1 — Customer-Initiated Push (Recommended: scripts/ico_push.sh)",
+            "  Zero-pip transfer from GCS to Intellibold ADLS Gen2 (never via Cloud Shell 5 GB $HOME).",
+            "  Never pass a raw SAS URL containing ?sig= on the command line (rejected with exit 2).",
+            "  Provide the Intellibold target SAS via --target-sas-file <path|->, ICO_TARGET_SAS_URL, or TTY prompt:",
+            "  bash scripts/ico_push.sh \\",
+            f'    --source "{dest_run_uri}" \\',
+            "    --target-sas-file /path/to/intellibold_target_sas.txt",
+            "  # Optional keyless server-side copy (recommended for runs > 5 GiB; zero JSON keys):",
+            "  bash scripts/ico_push.sh \\",
+            f'    --source "{dest_run_uri}" \\',
+            '    --gcs-sign-sa "<GCS_SIGNING_SA>" \\',
+            "    --target-sas-file /path/to/intellibold_target_sas.txt",
+            "  # Tip: add --dry-run to validate first, or --receipt-out ./transfer_receipt.json for a local receipt.",
             "",
-            "   # Option B — Grant temporary read-only objectViewer to ingestion identity:",
-            f"   gcloud storage buckets add-iam-policy-binding gs://{dest_ctx['bucket']} \\",
-            '     --member="serviceAccount:<INGESTION_SA>" --role="roles/storage.objectViewer"',
+            "Option 2 — Intellibold-Initiated Pull (Zero Static Keys)",
+            "  WARNING: NEVER create or export GCP service account JSON key files.",
+            "  Printed guidance only — this collector never executes IAM or storage mutations.",
+            f"  # Step A — Grant temporary CEL prefix-conditioned roles/storage.objectViewer on {dest_ctx['bucket']}/{run_prefix}/:",
+            f'  gcloud storage buckets add-iam-policy-binding "gs://{dest_ctx["bucket"]}" \\',
+            '    --member="serviceAccount:<INTELLIBOLD_PULL_SA>" \\',
+            '    --role="roles/storage.objectViewer" \\',
+            f"    --condition='{cel_cond}'",
+            f'  # Share "{dest_run_uri}" with Intellibold once the conditional binding is active.',
             "",
-            "2. Optional manual cleanup AFTER transfer is confirmed (never auto-deleted):",
-            f'   gcloud storage rm -r "{dest_run_uri}"',
+            "  # Step B — Revoke immediately after transfer_receipt.json is confirmed:",
+            f'  gcloud storage buckets remove-iam-policy-binding "gs://{dest_ctx["bucket"]}" \\',
+            '    --member="serviceAccount:<INTELLIBOLD_PULL_SA>" \\',
+            '    --role="roles/storage.objectViewer" \\',
+            f"    --condition='{cel_cond}'",
+            "",
+            "Option 3 — Optional Manual Source Cleanup (Never Auto-Deleted)",
+            "  This collector never automatically deletes staged files (cleanup_not_performed: true).",
+            "  Only AFTER transfer completion and transfer_receipt.json confirmation:",
+            f'  gcloud storage rm -r "{dest_run_uri}"',
         ]
     else:
+        direct_cel_cond = (
+            f'expression=resource.name.startsWith("projects/_/buckets/<YOUR-BUCKET>/objects/ico-handoff/{run_id}/"),'
+            f"title=ico-pull-{run_id},description=Temporary read-only ICO pull grant"
+        )
         handoff_lines += [
             f"Direct-mode files saved locally at: {dest_run_uri}",
-            "To stage to GCS from a local workstation or Cloud Shell:",
-            f'  gcloud storage cp -r "{dest_run_uri}" gs://<YOUR-BUCKET>/ico-handoff/',
+            "",
+            "Option 1 — Customer-Initiated Push (Recommended: scripts/ico_push.sh)",
+            "  Zero-pip streaming upload directly from this local directory to Intellibold ADLS Gen2.",
+            "  Never pass a raw SAS URL containing ?sig= on the command line (rejected with exit 2).",
+            "  Provide the Intellibold target SAS via --target-sas-file <path|->, ICO_TARGET_SAS_URL, or TTY prompt:",
+            "  bash scripts/ico_push.sh \\",
+            f'    --source "{dest_run_uri}" \\',
+            "    --target-sas-file /path/to/intellibold_target_sas.txt",
+            "  # Tip: add --dry-run to validate first, or --receipt-out ./transfer_receipt.json for a local receipt.",
+            "",
+            "Option 2 — Intellibold-Initiated Pull (Zero Static Keys)",
+            "  WARNING: NEVER create or export GCP service account JSON key files.",
+            "  Direct-mode files are on local disk; if policy requires Intellibold Pull, stage to BYO GCS first:",
+            f'  gcloud storage cp -r "{dest_run_uri}" "gs://<YOUR-BUCKET>/ico-handoff/{run_id}"',
+            "  Then grant a temporary CEL prefix-conditioned roles/storage.objectViewer binding to",
+            f'  serviceAccount:<INTELLIBOLD_PULL_SA> scoped to projects/_/buckets/<YOUR-BUCKET>/objects/ico-handoff/{run_id}/,',
+            "  and revoke immediately after transfer:",
+            '  gcloud storage buckets remove-iam-policy-binding "gs://<YOUR-BUCKET>" \\',
+            '    --member="serviceAccount:<INTELLIBOLD_PULL_SA>" \\',
+            '    --role="roles/storage.objectViewer" \\',
+            f"    --condition='{direct_cel_cond}'",
+            "",
+            "Option 3 — Optional Manual Source Cleanup (Never Auto-Deleted)",
+            "  This collector never automatically deletes local output files (cleanup_not_performed: true).",
+            "  Only AFTER transfer completion and transfer_receipt.json confirmation:",
+            f'  rm -rf "{dest_run_uri}"',
         ]
 
     checklist_lines = [f"ICO GCP v2 Limitations & Backfill Checklist — {run_id}", ""]
