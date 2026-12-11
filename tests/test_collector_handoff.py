@@ -130,6 +130,10 @@ class AwsHandoffTest(unittest.TestCase):
         self.assertIn("aws iam delete-role-policy", handoff_text)
         self.assertIn("aws iam delete-role", handoff_text)
         self.assertIn("NEVER create or share static IAM", handoff_text)
+        # Heredoc terminators must be at column 0 for copy-paste validity
+        self.assertIn("\nEOF\n", handoff_text)
+        self.assertEqual(handoff_text.count("\nEOF\n"), 2)
+        self.assertNotIn("\n  EOF", handoff_text)
 
         # Option 3: Manual S3 cleanup
         self.assertIn(f'aws s3 rm --recursive "{dest_run_uri}"', handoff_text)
@@ -241,6 +245,21 @@ class AzureHandoffTest(unittest.TestCase):
             handoff_text,
         )
 
+        # Collector itself must never have executed any SAS or RBAC mutations
+        for call in rt.cmd_calls:
+            cmd_str = " ".join(call.cmd)
+            self.assertNotIn("generate-sas", call.cmd, f"Collector must never generate SAS: {call.cmd}")
+            self.assertNotIn(
+                "revoke-delegation-keys",
+                call.cmd,
+                f"Collector must never revoke delegation keys: {call.cmd}",
+            )
+            self.assertNotIn(
+                "role assignment create",
+                cmd_str,
+                f"Collector must never create RBAC role assignments: {call.cmd}",
+            )
+
     def test_direct_mode_emits_three_option_handoff_for_local_directory(self) -> None:
         csv_body = b"Date,CostInBillingCurrency,MeterCategory\n2026-11-01,10.50,Compute\n"
 
@@ -300,6 +319,12 @@ class AzureHandoffTest(unittest.TestCase):
             _assert_common_handoff_contract(self, handoff_text, dest_run_uri=dest_run_uri)
             self.assertIn("revoke-delegation-keys", handoff_text)
             self.assertIn(f'rm -rf "{dest_run_uri}"', handoff_text)
+
+            for call in rt.cmd_calls:
+                cmd_str = " ".join(call.cmd)
+                self.assertNotIn("generate-sas", call.cmd)
+                self.assertNotIn("revoke-delegation-keys", call.cmd)
+                self.assertNotIn("role assignment create", cmd_str)
 
 
 class GcpHandoffTest(unittest.TestCase):
@@ -398,8 +423,13 @@ class GcpHandoffTest(unittest.TestCase):
 
             handoff_text = (Path(tmpdir) / "handoff.txt").read_text(encoding="utf-8")
             _assert_common_handoff_contract(self, handoff_text, dest_run_uri=dest_run_uri)
-            self.assertIn("serviceAccount:<INTELLIBOLD_PULL_SA>", handoff_text)
-            self.assertIn("remove-iam-policy-binding", handoff_text)
+            self.assertIn('gcloud storage buckets remove-iam-policy-binding "gs://<YOUR-BUCKET>"', handoff_text)
+            self.assertIn('--member="serviceAccount:<INTELLIBOLD_PULL_SA>"', handoff_text)
+            self.assertIn('--role="roles/storage.objectViewer"', handoff_text)
+            self.assertIn(
+                'resource.name.startsWith("projects/_/buckets/<YOUR-BUCKET>/objects/ico-handoff/run-gcp-direct-01/")',
+                handoff_text,
+            )
             self.assertIn(f'rm -rf "{dest_run_uri}"', handoff_text)
 
 

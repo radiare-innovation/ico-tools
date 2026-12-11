@@ -3608,6 +3608,10 @@ def _run(
             f'  gcloud storage rm -r "{dest_run_uri}"',
         ]
     else:
+        direct_cel_cond = (
+            f'expression=resource.name.startsWith("projects/_/buckets/<YOUR-BUCKET>/objects/ico-handoff/{run_id}/"),'
+            f"title=ico-pull-{run_id},description=Temporary read-only ICO pull grant"
+        )
         handoff_lines += [
             f"Direct-mode files saved locally at: {dest_run_uri}",
             "",
@@ -3625,8 +3629,12 @@ def _run(
             "  Direct-mode files are on local disk; if policy requires Intellibold Pull, stage to BYO GCS first:",
             f'  gcloud storage cp -r "{dest_run_uri}" "gs://<YOUR-BUCKET>/ico-handoff/{run_id}"',
             "  Then grant a temporary CEL prefix-conditioned roles/storage.objectViewer binding to",
-            f'  serviceAccount:<INTELLIBOLD_PULL_SA> scoped to projects/_/buckets/<YOUR-BUCKET>/objects/ico-handoff/{run_id}/',
-            "  and revoke immediately after transfer using gcloud storage buckets remove-iam-policy-binding.",
+            f'  serviceAccount:<INTELLIBOLD_PULL_SA> scoped to projects/_/buckets/<YOUR-BUCKET>/objects/ico-handoff/{run_id}/,',
+            "  and revoke immediately after transfer:",
+            '  gcloud storage buckets remove-iam-policy-binding "gs://<YOUR-BUCKET>" \\',
+            '    --member="serviceAccount:<INTELLIBOLD_PULL_SA>" \\',
+            '    --role="roles/storage.objectViewer" \\',
+            f"    --condition='{direct_cel_cond}'",
             "",
             "Option 3 — Optional Manual Source Cleanup (Never Auto-Deleted)",
             "  This collector never automatically deletes local output files (cleanup_not_performed: true).",
