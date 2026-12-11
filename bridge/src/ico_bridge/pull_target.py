@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, parse_qsl, quote, urlsplit
 
 from ico_bridge.errors import BridgeIntegrityError, BridgeUsageError, PullTransferError
 from ico_bridge.pull_runtime import (
+    header_ci,
     runtime_getenv,
     runtime_is_tty,
     runtime_prompt_secret,
@@ -37,16 +38,8 @@ _RETRYABLE_HTTP_STATUSES = frozenset({0, 408, 429, 500, 502, 503, 504})
 _XML_ERROR_CODE_RE = re.compile(r"<Code>([^<]+)</Code>", re.IGNORECASE)
 
 
-def _header_ci(headers: Mapping[str, str], name: str) -> Optional[str]:
-    target = name.lower()
-    for key, val in headers.items():
-        if key.lower() == target:
-            return val
-    return None
-
-
 def _extract_azure_error_code(headers: Mapping[str, str], body: bytes) -> str:
-    hdr_code = _header_ci(headers, "x-ms-error-code")
+    hdr_code = header_ci(headers, "x-ms-error-code")
     if hdr_code and hdr_code.strip():
         return hdr_code.strip()
     if body:
@@ -267,7 +260,7 @@ class AzureAdlsTargetClient:
                 return resp
 
             resp_headers = getattr(resp, "headers", None) or {}
-            retry_after = _header_ci(resp_headers, "retry-after")
+            retry_after = header_ci(resp_headers, "retry-after")
             delay: Optional[float] = None
             if retry_after is not None:
                 try:
@@ -332,7 +325,7 @@ class AzureAdlsTargetClient:
                 f"{self.target_sas.blob_base_url(self.hyperscaler, self.run_id, rel_path)} "
                 f"(HTTP {status}): {snippet}"
             )
-        cl_raw = _header_ci(headers, "content-length")
+        cl_raw = header_ci(headers, "content-length")
         if cl_raw is None:
             raise PullTransferError(f"HEAD response missing Content-Length for {rel_path}.")
         try:
@@ -341,7 +334,7 @@ class AzureAdlsTargetClient:
             raise PullTransferError(
                 f"HEAD response invalid Content-Length {cl_raw!r} for {rel_path}."
             ) from exc
-        md5_val = _header_ci(headers, "content-md5")
+        md5_val = header_ci(headers, "content-md5")
         metadata: Dict[str, str] = {}
         for k, v in headers.items():
             kl = k.lower()

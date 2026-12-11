@@ -83,11 +83,16 @@ class FakePullRuntime:
         http_handler: Optional[Callable[[FakeHttpCall], FakeHttpResponse]] = None,
         env: Optional[Dict[str, str]] = None,
         stdin_text: str = "",
+        tty: bool = False,
+        prompt_answers: Optional[Sequence[str]] = None,
     ) -> None:
         self._cmd_handler = cmd_handler
         self._http_handler = http_handler
         self.env: Dict[str, str] = dict(env or {})
         self._stdin_text = stdin_text
+        self._tty = tty
+        self._prompt_answers = list(prompt_answers or [])
+        self.prompt_calls: List[str] = []
         self.cmd_calls: List[FakeCmdCall] = []
         self.http_calls: List[FakeHttpCall] = []
         self.sleep_calls: List[float] = []
@@ -139,6 +144,15 @@ class FakePullRuntime:
 
     def read_stdin(self) -> str:
         return self._stdin_text
+
+    def is_tty(self) -> bool:
+        return self._tty
+
+    def prompt(self, message: str = "") -> str:
+        self.prompt_calls.append(message)
+        if self._prompt_answers:
+            return self._prompt_answers.pop(0)
+        return ""
 
     def utc_now(self) -> datetime:
         self._tick += 1
@@ -310,11 +324,17 @@ def test_pull_aws_s3_cross_account_role_with_external_id_and_receipt(
     assert receipt["run"]["manifest_schema_version"] == "2.0"
     assert receipt["run"]["manifest_sha256"] == _sha256_hex(objects["manifest.json"])
     assert receipt["run"]["run_id"] == "run-synthetic-001"
-    assert receipt["endpoints"]["source"] == "s3://example-byo-bucket/staging/run-synthetic-001"
+    assert receipt["endpoints"] == {
+        "source_uri": "s3://example-byo-bucket/staging/run-synthetic-001",
+        "dest_dir": str(dest_dir.resolve()),
+    }
     assert receipt["totals"]["dataset_files"] == 1
     assert receipt["totals"]["auxiliary_files"] == 1
+    assert receipt["totals"]["manifest_files"] == 1
     assert receipt["totals"]["skipped_verified_files"] == 0
+    assert receipt["totals"]["skipped_verified_bytes"] == 0
     assert [f["path"] for f in receipt["files"]] == [rel_cur, "handoff.txt", "manifest.json"]
+    assert [f["dataset"] for f in receipt["files"]] == ["cur2", None, None]
     assert all(f["verified"] is True for f in receipt["files"])
     assert receipt["files"][0]["computed_sha256"] == _sha256_hex(objects[rel_cur])
     assert receipt["files"][0]["target_content_md5"] == _md5_b64(objects[rel_cur])
@@ -359,26 +379,54 @@ def test_pull_aws_requires_role_arn_and_external_id_exit_2(
     assert rt.cmd_calls == []
 
 
+@pytest.mark.parametrize(
+    "signed_url,secret_sig",
+    [
+        (
+            "https://examplestorage.blob.core.windows.net/billing/run-synthetic-001"
+            "?sv=2022-11-02&sp=rl&sig=SuperSecretSasSigValue999",
+            "SuperSecretSasSigValue999",
+        ),
+        (
+            "https://example-byo-bucket.s3.amazonaws.com/staging/run-synthetic-001/manifest.json"
+            "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=SuperSecretAwsSig888",
+            "SuperSecretAwsSig888",
+        ),
+        (
+            "https://storage.googleapis.com/example-byo-bucket/staging/run-synthetic-001/manifest.json"
+            "?X-Goog-Algorithm=GOOG4-RSA-SHA256&x-goog-signature=SuperSecretGcpSig777",
+            "SuperSecretGcpSig777",
+        ),
+    ],
+)
 def test_pull_refuses_raw_sig_query_on_cli_args_exit_2_and_redacts(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    signed_url: str,
+    secret_sig: str,
 ) -> None:
+    from ico_bridge.pull_sources import sanitize_text
+
     rt = FakePullRuntime()
-    secret_sig = "SuperSecretSasSigValue999"
-    raw_url = (
-        "https://examplestorage.blob.core.windows.net/billing/run-synthetic-001"
-        f"?sv=2022-11-02&sp=rl&sig={secret_sig}"
-    )
     rc = cli_main(
-        ["pull", "--source", raw_url, "--dest-dir", str(tmp_path / "out")],
+        ["pull", "--source", signed_url, "--dest-dir", str(tmp_path / "out")],
         runtime=rt,
     )
     captured = capsys.readouterr()
     assert rc == 2
     assert secret_sig not in captured.out
     assert secret_sig not in captured.err
-    assert "sig=" not in captured.err.lower() or "?sig=" in captured.err.lower()
     assert rt.cmd_calls == []
     assert rt.http_calls == []
+
+    # Also verify sanitize_text redacts bare query-fragment signatures (without full URL prefix).
+    raw_query_fragment = (
+        "?sig=BareAzureSecret111&X-Amz-Signature=BareAwsSecret222&X-Goog-Signature=BareGcpSecret333"
+    )
+    redacted = sanitize_text(raw_query_fragment)
+    assert "BareAzureSecret111" not in redacted
+    assert "BareAwsSecret222" not in redacted
+    assert "BareGcpSecret333" not in redacted
 
 
 def _aws_cmd_handler_for_objects(
@@ -434,6 +482,12 @@ def _aws_cmd_handler_for_objects(
             "path",
         ),
         (lambda m: m["handoff"].__setitem__("artifacts", ["manifest.json", "../escape.txt"]), "path"),
+        (
+            lambda m: m["handoff"].__setitem__(
+                "artifacts", ["manifest.json", "transfer_receipt.json"]
+            ),
+            "transfer_receipt.json",
+        ),
     ],
 )
 def test_pull_hard_fails_before_downloading_datasets_on_invalid_or_unsafe_manifests(
@@ -559,6 +613,128 @@ def test_pull_gates_partial_and_channel_partner_runs_until_explicitly_allowed(
         "allow_partial": True,
         "allow_channel_partner": True,
     }
+
+
+def test_pull_tty_confirmation_for_partial_and_channel_partner_and_non_interactive_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    objects = _make_aws_run_objects(tmp_path)
+    manifest = json.loads(objects["manifest.json"].decode("utf-8"))
+    manifest["status"] = "partial"
+    manifest["scope"]["is_channel_partner"] = True
+    manifest["scope"]["commercial_pricing_valid"] = False
+    objects["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+
+    # 1. Interactive TTY declining first gate ('n') -> exit 2, zero dataset downloads.
+    downloaded_decline: List[str] = []
+    rt_decline = FakePullRuntime(
+        cmd_handler=_aws_cmd_handler_for_objects(objects, downloaded_rels=downloaded_decline),
+        tty=True,
+        prompt_answers=["n"],
+    )
+    rc_decline = cli_main(
+        [
+            "pull",
+            "--source",
+            "s3://example-byo-bucket/staging/run-synthetic-001",
+            "--dest-dir",
+            str(tmp_path / "dest_tty_decline"),
+            "--aws-role-arn",
+            SYNTH_AWS_ROLE_ARN,
+            "--aws-external-id",
+            SYNTH_EXTERNAL_ID,
+        ],
+        runtime=rt_decline,
+    )
+    err_decline = capsys.readouterr().err
+    assert rc_decline == 2
+    assert "--allow-channel-partner" in err_decline
+    assert len(rt_decline.prompt_calls) == 1
+    assert downloaded_decline == ["manifest.json"]
+
+    # 2. Interactive TTY confirming channel partner ('y') then declining partial ('n') -> exit 2.
+    downloaded_decline_p: List[str] = []
+    rt_decline_p = FakePullRuntime(
+        cmd_handler=_aws_cmd_handler_for_objects(objects, downloaded_rels=downloaded_decline_p),
+        tty=True,
+        prompt_answers=["y", "n"],
+    )
+    rc_decline_p = cli_main(
+        [
+            "pull",
+            "--source",
+            "s3://example-byo-bucket/staging/run-synthetic-001",
+            "--dest-dir",
+            str(tmp_path / "dest_tty_decline_partial"),
+            "--aws-role-arn",
+            SYNTH_AWS_ROLE_ARN,
+            "--aws-external-id",
+            SYNTH_EXTERNAL_ID,
+        ],
+        runtime=rt_decline_p,
+    )
+    err_decline_p = capsys.readouterr().err
+    assert rc_decline_p == 2
+    assert "--allow-partial" in err_decline_p
+    assert len(rt_decline_p.prompt_calls) == 2
+    assert downloaded_decline_p == ["manifest.json"]
+
+    # 3. Interactive TTY confirming both gates ('y', 'yes') -> exit 0, acknowledged_gates both True.
+    dest_tty_ok = tmp_path / "dest_tty_ok"
+    rt_ok = FakePullRuntime(
+        cmd_handler=_aws_cmd_handler_for_objects(objects),
+        tty=True,
+        prompt_answers=["y", "yes"],
+    )
+    rc_ok = cli_main(
+        [
+            "pull",
+            "--source",
+            "s3://example-byo-bucket/staging/run-synthetic-001",
+            "--dest-dir",
+            str(dest_tty_ok),
+            "--aws-role-arn",
+            SYNTH_AWS_ROLE_ARN,
+            "--aws-external-id",
+            SYNTH_EXTERNAL_ID,
+        ],
+        runtime=rt_ok,
+    )
+    cap_ok = capsys.readouterr()
+    assert rc_ok == 0, cap_ok.err
+    assert len(rt_ok.prompt_calls) == 2
+    receipt_ok = json.loads((dest_tty_ok / "transfer_receipt.json").read_text(encoding="utf-8"))
+    assert receipt_ok["run"]["acknowledged_gates"] == {
+        "allow_partial": True,
+        "allow_channel_partner": True,
+    }
+
+    # 4. --non-interactive even with tty=True -> exit 2 WITHOUT prompting.
+    downloaded_ni: List[str] = []
+    rt_ni = FakePullRuntime(
+        cmd_handler=_aws_cmd_handler_for_objects(objects, downloaded_rels=downloaded_ni),
+        tty=True,
+        prompt_answers=["y", "y"],
+    )
+    rc_ni = cli_main(
+        [
+            "pull",
+            "--source",
+            "s3://example-byo-bucket/staging/run-synthetic-001",
+            "--dest-dir",
+            str(tmp_path / "dest_non_interactive"),
+            "--aws-role-arn",
+            SYNTH_AWS_ROLE_ARN,
+            "--aws-external-id",
+            SYNTH_EXTERNAL_ID,
+            "--non-interactive",
+        ],
+        runtime=rt_ni,
+    )
+    _ = capsys.readouterr()
+    assert rc_ni == 2
+    assert rt_ni.prompt_calls == []
+    assert downloaded_ni == ["manifest.json"]
 
 
 def _crc32c_b64_reference(data: bytes) -> str:
@@ -840,8 +1016,12 @@ def test_pull_azure_blob_sas_via_file_stdin_env_redacts_everywhere(
     receipt = json.loads(receipt_text)
     assert receipt["schema_version"] == "1.0"
     assert receipt["direction"] == "operator_pull"
-    assert receipt["endpoints"]["source"] == base_url
+    assert receipt["endpoints"] == {
+        "source_uri": base_url,
+        "dest_dir": str(dest_dir.resolve()),
+    }
     assert receipt["run"]["hyperscaler"] == "azure"
+    assert receipt["files"][0]["dataset"] == "usage_actual"
     assert receipt["files"][0]["verification_method"] == "bytes+content_md5"
     assert receipt["source_cleanup_not_performed"] is True
 
@@ -987,10 +1167,17 @@ def test_pull_resume_skips_only_byte_and_checksum_verified_files(
     receipt = json.loads((dest_dir / "transfer_receipt.json").read_text(encoding="utf-8"))
     assert receipt["totals"]["dataset_files"] == 3
     assert receipt["totals"]["skipped_verified_files"] == 1
+    assert receipt["totals"]["skipped_verified_bytes"] == len(file_a_bytes)
     by_path = {entry["path"]: entry for entry in receipt["files"]}
     assert by_path[file_a_rel]["skipped_verified"] is True
+    assert by_path[file_a_rel]["transport"] == "skipped_verified"
+    assert by_path[file_a_rel]["dataset"] == "usage_actual"
     assert by_path[file_b_rel]["skipped_verified"] is False
+    assert by_path[file_b_rel]["transport"] == "local_pull"
     assert by_path[file_c_rel]["skipped_verified"] is False
+    assert by_path[file_c_rel]["transport"] == "local_pull"
+    assert by_path["handoff.txt"]["dataset"] is None
+    assert by_path["manifest.json"]["dataset"] is None
     assert all(entry["verified"] is True for entry in receipt["files"])
 
 

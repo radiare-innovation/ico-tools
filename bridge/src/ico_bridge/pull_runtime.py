@@ -30,6 +30,17 @@ class CmdResult:
     stderr: str = ""
 
 
+def header_ci(
+    headers: Mapping[str, str], name: str, default: Optional[str] = None
+) -> Optional[str]:
+    """Case-insensitive HTTP header lookup."""
+    target = name.lower()
+    for key, val in headers.items():
+        if key.lower() == target:
+            return val
+    return default
+
+
 @dataclass
 class HttpResponse:
     """Result returned by PullRuntime.http_request."""
@@ -46,11 +57,7 @@ class HttpResponse:
         return json.loads(self.text)
 
     def header(self, name: str, default: Optional[str] = None) -> Optional[str]:
-        target = name.lower()
-        for k, v in self.headers.items():
-            if k.lower() == target:
-                return v
-        return default
+        return header_ci(self.headers, name, default)
 
 
 class PullRuntime(Protocol):
@@ -243,6 +250,13 @@ class DefaultPullRuntime:
     def prompt_secret(self, message: str = "") -> str:
         return getpass.getpass(message)
 
+    def prompt(self, message: str = "") -> str:
+        if message:
+            sys.stderr.write(message)
+            sys.stderr.flush()
+        line = sys.stdin.readline()
+        return line.rstrip("\r\n") if line else ""
+
     def utc_now(self) -> datetime:
         return datetime.now(timezone.utc)
 
@@ -279,6 +293,29 @@ def runtime_prompt_secret(runtime: Any, message: str = "") -> str:
     if callable(fn):
         return str(fn(message))
     return getpass.getpass(message)
+
+
+def runtime_prompt(runtime: Any, message: str = "") -> str:
+    fn = getattr(runtime, "prompt", None)
+    if callable(fn):
+        return str(fn(message))
+    if message:
+        sys.stderr.write(message)
+        sys.stderr.flush()
+    line = sys.stdin.readline()
+    return line.rstrip("\r\n") if line else ""
+
+
+def runtime_prompt_confirm(runtime: Any, message: str) -> bool:
+    """Prompt an interactive TTY operator for explicit yes/no confirmation."""
+    confirm_fn = getattr(runtime, "prompt_confirm", None)
+    if callable(confirm_fn):
+        return bool(confirm_fn(message))
+    try:
+        answer = runtime_prompt(runtime, message)
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 def runtime_stream_cmd(

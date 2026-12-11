@@ -64,8 +64,8 @@ Before any transfer begins, both `scripts/ico_push.sh` and `ico-bridge pull` val
 
 - **Invalid manifest / path traversal:** Missing required fields, unsupported `schema_version`, invalid `datasets/<name>/...` relative paths, `..` segments, or `transfer_receipt.json` listed in `manifest.handoff.artifacts` → **hard-fail (`exit 2`)**.
 - **`status: "blocked"` or `"dry_run"`:** Always refused (**`exit 2`**); cannot be overridden.
-- **`status: "partial"`:** Refused (**`exit 2`**) unless `--allow-partial` is explicitly passed.
-- **`scope.commercial_pricing_valid: false` (Channel Partner / pro-forma):** Refused (**`exit 2`**) unless `--allow-channel-partner` is explicitly passed.
+- **`status: "partial"`:** Refused (**`exit 2`**) unless `--allow-partial` is explicitly passed or confirmed interactively (`y/N`) in a TTY (always refused with `exit 2` in `--non-interactive` or non-TTY mode).
+- **`scope.commercial_pricing_valid: false` (Channel Partner / pro-forma):** Refused (**`exit 2`**) unless `--allow-channel-partner` is explicitly passed or confirmed interactively (`y/N`) in a TTY (always refused with `exit 2` in `--non-interactive` or non-TTY mode).
 
 ---
 
@@ -118,7 +118,7 @@ bash scripts/ico_push.sh \
 ```
 
 #### Microsoft Azure Blob (`https://<ACCOUNT>.blob.core.windows.net/...`) — Server-Side Copy
-Mints a short-lived read-only User Delegation SAS via `az storage blob generate-sas --as-user --auth-mode login` (or reads `--source-sas-file` / `ICO_SOURCE_SAS_URL`) and copies server-side via `Put Block From URL`:
+Mints a short-lived read-only User Delegation SAS via `az storage container generate-sas --as-user --auth-mode login` (or reads `--source-sas-file` / `ICO_SOURCE_SAS_URL`) and copies server-side via `Put Block From URL`:
 
 ```bash
 bash scripts/ico_push.sh \
@@ -281,7 +281,7 @@ Downstream **Microsoft Fabric** ingestion pipelines must trigger **only** on the
 Both `scripts/ico_push.sh` and `ico-bridge pull` enforce the same strict ordering:
 
 1. **Phase 1 — Dataset files:** All `datasets[].files[]` objects are transferred/skip-verified and checksum-verified.
-2. **Phase 2 — Auxiliary artifacts:** Non-manifest artifacts in `manifest.handoff.artifacts` (`handoff.txt`, `export.log`, `backfill_checklist.txt`, etc.) are transferred/skip-verified.
+2. **Phase 2 — Auxiliary artifacts:** Non-manifest artifacts in `manifest.handoff.artifacts` (`handoff.txt`, `export.log`, `backfill_checklist.txt`, etc.) are streamed and SHA-256 verified (`computed_sha256` populated on upload).
 3. **Phase 3 — `manifest.json`:** The validated `manifest.json` (`schema_version: "2.0"`) is uploaded unchanged and verified.
 4. **Phase 4 — `transfer_receipt.json`:** Written **strictly last** via atomic single-request `Put Blob` (or atomic local temp-file rename). Any failure or `Ctrl+C` in Phases 1–3 exits non-zero (`1` or `130`) **without writing `transfer_receipt.json`**.
 
@@ -296,9 +296,9 @@ Both `scripts/ico_push.sh` and `ico-bridge pull` enforce the same strict orderin
 | `transport` | `"put_block_from_url"` \| `"stream_put_block"` \| `"mixed"` \| `"local_pull"` | Overall transfer transport across dataset files |
 | `tool` | `{name, version, started_at, completed_at}` | Tool name (`"ico_push.sh"` or `"ico-bridge pull"`), version, and ISO-8601 UTC timestamps |
 | `run` | `{manifest_schema_version, manifest_sha256, customer_id, hyperscaler, run_id, manifest_status, source_mode, commercial_pricing_valid, acknowledged_gates}` | Copied run identity, `manifest.json` SHA-256, and `{allow_partial, allow_channel_partner}` |
-| `endpoints` | `object` | Redacted source/target URIs (never contains `?sig=` or signed query params) and `target_sas_permissions_mode` (`"rcw"`, `"cw"`, or omitted on local pull) |
-| `totals` | `{dataset_files, auxiliary_files, manifest_files?, total_files, transferred_files, skipped_verified_files, transferred_bytes, skipped_verified_bytes?, verified_bytes}` | File and byte accounting across transferred and skip-verified files |
-| `files[]` | `array<object>` | Per-file entries: `path`, `role` (`"dataset"` \| `"auxiliary"` \| `"manifest"`), `dataset`, `bytes`, `transport` (`"put_block_from_url"` \| `"stream_put_block"` \| `"put_blob_empty"` \| `"skipped_verified"` \| `"local_pull"`), `manifest_checksum`, `target_content_md5` (on ADLS), `computed_sha256`, `verification_method`, `verified: true` (plus `skipped_verified: bool` in `ico-bridge pull`) |
+| `endpoints` | `object` | Redacted source/target URIs (never contains `?sig=` or signed query params): ADLS targets emit `{source_uri, target_base_uri, target_run_uri, target_sas_permissions_mode}` (`"rcw"` \| `"cw"`); local pull emits `{source_uri, dest_dir}` |
+| `totals` | `{dataset_files, auxiliary_files, manifest_files, total_files, transferred_files, skipped_verified_files, transferred_bytes, skipped_verified_bytes, verified_bytes}` | File and byte accounting across transferred and skip-verified files |
+| `files[]` | `array<object>` | Per-file entries: `path`, `role` (`"dataset"` \| `"auxiliary"` \| `"manifest"`), `dataset` (`string \| null`), `bytes`, `transport` (`"put_block_from_url"` \| `"stream_put_block"` \| `"put_blob_empty"` \| `"skipped_verified"` \| `"local_pull"`), `manifest_checksum`, `target_content_md5`, `computed_sha256`, `verification_method`, `verified: true` (plus `skipped_verified: bool` in `ico-bridge pull`) |
 | `source_cleanup_not_performed` | `true` | Always `true`; source files are never auto-deleted |
 
 ### Integrity Verification Matrix
@@ -307,7 +307,7 @@ Both `scripts/ico_push.sh` and `ico-bridge pull` enforce the same strict orderin
 |---|---|---|
 | **Server-side copy (`put_block_from_url`)** | Source `content_md5` / `sha256_full_object` / `sha256_composite` / `etag` / `crc32c` / `bytes` | `rcw`: `HEAD` confirms `Content-Length` and `Content-MD5` (when available); `cw`: `Put Block List` sets `x-ms-blob-content-md5` when source `content_md5` is known |
 | **Streaming upload (`stream_put_block`)** | Computes SHA-256 & MD5 in-memory while streaming and verifies against `manifest_checksum` **before** `Put Block List` | `rcw`: `HEAD` confirms `Content-Length` & `Content-MD5`; `cw`: `Put Block List` sets `x-ms-blob-content-md5` |
-| **Skip-verified resume (`skipped_verified`)** | Requires `rcw` (`HEAD` allowed) and matching `bytes` + `Content-MD5` (or source checksum) | Never skips on blob existence alone |
+| **Skip-verified resume (`skipped_verified`)** | Requires `rcw` (`HEAD` allowed) and matching `bytes` + `Content-MD5` (or verified `x-ms-meta-ico_*` + `x-ms-meta-ico_checksum_verified: true` metadata for non-MD5 checksums) | Never skips on blob existence or size alone |
 | **Zero-byte files (`put_blob_empty`)** | Verifies `0` bytes + empty checksum against manifest | Single atomic `Put Blob` (`0` bytes) |
 
 ---

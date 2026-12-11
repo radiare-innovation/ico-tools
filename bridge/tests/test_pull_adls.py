@@ -816,20 +816,26 @@ def test_pull_adls_azure_server_side_put_block_from_url_4_phase_order_and_redact
     assert receipt["direction"] == "operator_pull"
     assert receipt["transport"] == "put_block_from_url"
     assert receipt["source_cleanup_not_performed"] is True
-    assert receipt["endpoints"]["source"] == src_base
-    assert receipt["endpoints"]["target_base_uri"] == TARGET_BASE_URL
-    assert receipt["endpoints"]["target_run_uri"] == f"{TARGET_BASE_URL}/{run_prefix}"
-    assert receipt["endpoints"]["target_sas_permissions_mode"] == "rcw"
+    assert receipt["endpoints"] == {
+        "source_uri": src_base,
+        "target_base_uri": TARGET_BASE_URL,
+        "target_run_uri": f"{TARGET_BASE_URL}/{run_prefix}",
+        "target_sas_permissions_mode": "rcw",
+    }
     assert receipt["totals"]["dataset_files"] == 1
     assert receipt["totals"]["auxiliary_files"] == 2
     assert receipt["totals"]["total_files"] == 4
     assert receipt["totals"]["skipped_verified_files"] == 0
     ds_entry = next(f for f in receipt["files"] if f["path"] == rel_ds)
+    assert ds_entry["dataset"] == "usage_actual"
     assert ds_entry["transport"] == "put_block_from_url"
     assert ds_entry["target_content_md5"] == _md5_b64(big_parquet)
     assert ds_entry["verified"] is True
     aux_entry = next(f for f in receipt["files"] if f["path"] == "handoff.txt")
+    assert aux_entry["dataset"] is None
     assert aux_entry["computed_sha256"] == _sha256_hex(handoff_bytes)
+    manifest_entry = next(f for f in receipt["files"] if f["path"] == "manifest.json")
+    assert manifest_entry["dataset"] is None
 
     # Verify failure in Phase 2 omits transfer_receipt.json and --receipt-out, exiting 1.
     server_fail = FakeAdlsTargetServer(
@@ -1531,10 +1537,13 @@ def test_pull_adls_rcw_skip_verified_resume_never_skips_on_size_alone_and_handle
     by_path = {f["path"]: f for f in receipt["files"]}
     assert by_path[rel_a]["skipped_verified"] is True
     assert by_path[rel_a]["transport"] == "skipped_verified"
+    assert by_path[rel_a]["dataset"] == "usage_actual"
     assert by_path[rel_b]["skipped_verified"] is False
     assert by_path[rel_c]["skipped_verified"] is False
     assert by_path[rel_d]["skipped_verified"] is False
     assert by_path[rel_e]["transport"] == "put_blob_empty"
+    assert by_path[rel_e]["dataset"] == "usage_actual"
+    assert by_path["manifest.json"]["dataset"] is None
 
 
 def test_pull_adls_cw_403_graceful_fallback_vs_authentication_failed_and_retries(

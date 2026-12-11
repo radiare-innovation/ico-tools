@@ -1337,6 +1337,89 @@ class AzureBlobSourceAdapter(SourceAdapter):
             offset = end + 1
 
 
+def _parse_bucket_prefix_uri(
+    source_uri: str, *, scheme: str, provider_label: str
+) -> Tuple[str, str]:
+    """Parse s3://<bucket>/<prefix> or gs://<bucket>/<prefix>, stripping trailing manifest.json."""
+    cleaned = source_uri.strip()
+    prefix_token = f"{scheme}://"
+    rest = cleaned[len(prefix_token) :]
+    if not rest or rest.startswith("/"):
+        raise _CliExit(
+            2,
+            f"ERROR: Invalid {provider_label} --source URI ({cleaned!r}); "
+            f"expected {scheme}://<bucket>/<prefix>.",
+        )
+    if "?" in rest or "#" in rest:
+        raise _CliExit(
+            2,
+            f"ERROR: Invalid {provider_label} --source URI: "
+            "query or fragment characters are not allowed.",
+        )
+    if "/" in rest:
+        bucket, prefix = rest.split("/", 1)
+    else:
+        bucket, prefix = rest, ""
+    bucket = bucket.strip()
+    prefix = prefix.strip("/")
+    if prefix == "manifest.json":
+        prefix = ""
+    elif prefix.endswith("/manifest.json"):
+        prefix = prefix[: -len("/manifest.json")]
+    if not bucket or any(ch.isspace() for ch in bucket):
+        raise _CliExit(
+            2,
+            f"ERROR: Invalid {provider_label} bucket name in --source ({cleaned!r}).",
+        )
+    return bucket, prefix
+
+
+def _read_cmd_stream_bytes(
+    rt: Any,
+    cmd: Sequence[str],
+    *,
+    label: str,
+    cli_name: str,
+    logger: _Logger,
+    chunk_size: int = 1024 * 1024,
+) -> bytes:
+    """Read an entire small object (such as manifest.json) from a CLI stream command."""
+    buf = bytearray()
+    with rt.stream_cmd(cmd, chunk_size=chunk_size) as stream:
+        for chunk in stream:
+            if chunk:
+                buf.extend(chunk)
+    if stream.returncode != 0:
+        err = logger.sanitize((stream.stderr or "").strip())
+        raise _CliExit(
+            2,
+            f"ERROR: Failed to read manifest.json from {label} "
+            f"({cli_name} exit {stream.returncode}{': ' + err if err else ''}).",
+        )
+    return bytes(buf)
+
+
+def _iter_cmd_stream_chunks(
+    rt: Any,
+    cmd: Sequence[str],
+    *,
+    chunk_size: int,
+    label: str,
+    cli_name: str,
+    logger: _Logger,
+) -> Iterator[bytes]:
+    """Stream re-chunked bounded blocks from a CLI command and verify exit code 0."""
+    with rt.stream_cmd(cmd, chunk_size=chunk_size) as stream:
+        yield from _rechunk_stream(stream, chunk_size)
+    if stream.returncode != 0:
+        err = logger.sanitize((stream.stderr or "").strip())
+        raise _CliExit(
+            1,
+            f"ERROR: Streaming download failed for {label} "
+            f"({cli_name} exit {stream.returncode}{': ' + err if err else ''}).",
+        )
+
+
 class AwsS3SourceAdapter(SourceAdapter):
     """Read-only adapter for Customer BYO AWS S3 runs using active AWS CLI STS sessions."""
 
@@ -1351,33 +1434,9 @@ class AwsS3SourceAdapter(SourceAdapter):
         rt: Any,
         logger: _Logger,
     ) -> None:
-        cleaned = source_uri.strip()
-        rest = cleaned[5:]  # strip "s3://"
-        if not rest or rest.startswith("/"):
-            raise _CliExit(
-                2,
-                f"ERROR: Invalid AWS S3 --source URI ({cleaned!r}); expected s3://<bucket>/<prefix>.",
-            )
-        if "?" in rest or "#" in rest:
-            raise _CliExit(
-                2,
-                "ERROR: Invalid AWS S3 --source URI: query or fragment characters are not allowed.",
-            )
-        if "/" in rest:
-            bucket, prefix = rest.split("/", 1)
-        else:
-            bucket, prefix = rest, ""
-        bucket = bucket.strip()
-        prefix = prefix.strip("/")
-        if prefix == "manifest.json":
-            prefix = ""
-        elif prefix.endswith("/manifest.json"):
-            prefix = prefix[: -len("/manifest.json")]
-        if not bucket or any(ch.isspace() for ch in bucket):
-            raise _CliExit(
-                2,
-                f"ERROR: Invalid AWS S3 bucket name in --source ({cleaned!r}).",
-            )
+        bucket, prefix = _parse_bucket_prefix_uri(
+            source_uri, scheme="s3", provider_label="AWS S3"
+        )
         self.bucket = bucket
         self.run_prefix = prefix
         self.rt = rt
@@ -1408,19 +1467,9 @@ class AwsS3SourceAdapter(SourceAdapter):
     def read_manifest_bytes(self) -> bytes:
         s3_uri = self._object_uri("manifest.json")
         cmd = self._aws_cmd(["s3", "cp", s3_uri, "-", "--only-show-errors"])
-        buf = bytearray()
-        with self.rt.stream_cmd(cmd, chunk_size=1024 * 1024) as stream:
-            for chunk in stream:
-                if chunk:
-                    buf.extend(chunk)
-        if stream.returncode != 0:
-            err = self.logger.sanitize((stream.stderr or "").strip())
-            raise _CliExit(
-                2,
-                f"ERROR: Failed to read manifest.json from {s3_uri} "
-                f"(aws exit {stream.returncode}{': ' + err if err else ''}).",
-            )
-        return bytes(buf)
+        return _read_cmd_stream_bytes(
+            self.rt, cmd, label=s3_uri, cli_name="aws", logger=self.logger
+        )
 
     def stat_object(self, rel_path: str) -> SourceObjectMeta:
         key = self._object_key(rel_path)
@@ -1504,17 +1553,14 @@ class AwsS3SourceAdapter(SourceAdapter):
         del expected_size
         s3_uri = self._object_uri(rel_path)
         cmd = self._aws_cmd(["s3", "cp", s3_uri, "-", "--only-show-errors"])
-        with self.rt.stream_cmd(cmd, chunk_size=chunk_size) as stream:
-            for chunk in stream:
-                if chunk:
-                    yield chunk
-        if stream.returncode != 0:
-            err = self.logger.sanitize((stream.stderr or "").strip())
-            raise _CliExit(
-                1,
-                f"ERROR: Streaming download failed for {s3_uri} "
-                f"(aws exit {stream.returncode}{': ' + err if err else ''}).",
-            )
+        yield from _iter_cmd_stream_chunks(
+            self.rt,
+            cmd,
+            chunk_size=chunk_size,
+            label=s3_uri,
+            cli_name="aws",
+            logger=self.logger,
+        )
 
 
 class GcsSourceAdapter(SourceAdapter):
@@ -1530,33 +1576,9 @@ class GcsSourceAdapter(SourceAdapter):
         rt: Any,
         logger: _Logger,
     ) -> None:
-        cleaned = source_uri.strip()
-        rest = cleaned[5:]  # strip "gs://"
-        if not rest or rest.startswith("/"):
-            raise _CliExit(
-                2,
-                f"ERROR: Invalid GCP GCS --source URI ({cleaned!r}); expected gs://<bucket>/<prefix>.",
-            )
-        if "?" in rest or "#" in rest:
-            raise _CliExit(
-                2,
-                "ERROR: Invalid GCP GCS --source URI: query or fragment characters are not allowed.",
-            )
-        if "/" in rest:
-            bucket, prefix = rest.split("/", 1)
-        else:
-            bucket, prefix = rest, ""
-        bucket = bucket.strip()
-        prefix = prefix.strip("/")
-        if prefix == "manifest.json":
-            prefix = ""
-        elif prefix.endswith("/manifest.json"):
-            prefix = prefix[: -len("/manifest.json")]
-        if not bucket or any(ch.isspace() for ch in bucket):
-            raise _CliExit(
-                2,
-                f"ERROR: Invalid GCP GCS bucket name in --source ({cleaned!r}).",
-            )
+        bucket, prefix = _parse_bucket_prefix_uri(
+            source_uri, scheme="gs", provider_label="GCP GCS"
+        )
         raw_sign_sa = getattr(args, "gcs_sign_sa", None)
         if raw_sign_sa is not None:
             raw_sign_sa = raw_sign_sa.strip()
@@ -1585,19 +1607,9 @@ class GcsSourceAdapter(SourceAdapter):
     def read_manifest_bytes(self) -> bytes:
         gs_uri = self._object_uri("manifest.json")
         cmd = ["gcloud", "storage", "cat", gs_uri]
-        buf = bytearray()
-        with self.rt.stream_cmd(cmd, chunk_size=1024 * 1024) as stream:
-            for chunk in stream:
-                if chunk:
-                    buf.extend(chunk)
-        if stream.returncode != 0:
-            err = self.logger.sanitize((stream.stderr or "").strip())
-            raise _CliExit(
-                2,
-                f"ERROR: Failed to read manifest.json from {gs_uri} "
-                f"(gcloud exit {stream.returncode}{': ' + err if err else ''}).",
-            )
-        return bytes(buf)
+        return _read_cmd_stream_bytes(
+            self.rt, cmd, label=gs_uri, cli_name="gcloud", logger=self.logger
+        )
 
     def stat_object(self, rel_path: str) -> SourceObjectMeta:
         gs_uri = self._object_uri(rel_path)
@@ -1710,17 +1722,14 @@ class GcsSourceAdapter(SourceAdapter):
         del expected_size
         gs_uri = self._object_uri(rel_path)
         cmd = ["gcloud", "storage", "cat", gs_uri]
-        with self.rt.stream_cmd(cmd, chunk_size=chunk_size) as stream:
-            for chunk in stream:
-                if chunk:
-                    yield chunk
-        if stream.returncode != 0:
-            err = self.logger.sanitize((stream.stderr or "").strip())
-            raise _CliExit(
-                1,
-                f"ERROR: Streaming download failed for {gs_uri} "
-                f"(gcloud exit {stream.returncode}{': ' + err if err else ''}).",
-            )
+        yield from _iter_cmd_stream_chunks(
+            self.rt,
+            cmd,
+            chunk_size=chunk_size,
+            label=gs_uri,
+            cli_name="gcloud",
+            logger=self.logger,
+        )
 
 
 def _extract_gcs_signed_url(raw_stdout: str) -> Optional[str]:
@@ -1846,6 +1855,21 @@ def _compact_utc(ts: dt.datetime) -> str:
     return ts.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+class RemoteBlobInfo:
+    """Properties returned by HEAD (Get Blob Properties) on an ADLS Gen2 target blob."""
+
+    def __init__(
+        self,
+        *,
+        content_length: int,
+        content_md5: Optional[str] = None,
+        metadata: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        self.content_length = int(content_length)
+        self.content_md5 = content_md5
+        self.metadata: Dict[str, str] = dict(metadata) if metadata else {}
+
+
 class AzureBlobTargetClient:
     """Azure Blob REST client over stdlib HTTPS for Put Block, Put Block List, Put Blob, and HEAD."""
 
@@ -1931,8 +1955,8 @@ class AzureBlobTargetClient:
             f"(HTTP {resp.status}).",
         )
 
-    def head_blob(self, rel_path: str) -> Optional[Tuple[int, Optional[str]]]:
-        """Return (content_length, content_md5) if blob exists, None if 404, or fail."""
+    def head_blob(self, rel_path: str) -> Optional[RemoteBlobInfo]:
+        """Return RemoteBlobInfo if blob exists, None if 404 or write-only cw 403, or fail."""
         resp = self._request_with_retry("HEAD", rel_path)
         if resp.status == 404:
             return None
@@ -1955,20 +1979,41 @@ class AzureBlobTargetClient:
         except ValueError:
             raise _CliExit(1, f"ERROR: HEAD response invalid Content-Length {cl_raw!r} for {rel_path}.")
         md5_val = _header_ci(resp.headers, "content-md5")
-        return content_length, (md5_val.strip() if md5_val and md5_val.strip() else None)
+        metadata: Dict[str, str] = {}
+        for k, v in resp.headers.items():
+            kl = k.lower()
+            if kl.startswith("x-ms-meta-"):
+                metadata[kl[len("x-ms-meta-") :]] = v.strip()
+        return RemoteBlobInfo(
+            content_length=content_length,
+            content_md5=(md5_val.strip() if md5_val and md5_val.strip() else None),
+            metadata=metadata,
+        )
 
-    def put_blob(self, rel_path: str, data: bytes, *, content_type: str) -> str:
+    def put_blob(
+        self,
+        rel_path: str,
+        data: bytes,
+        *,
+        content_type: str,
+        metadata: Optional[Mapping[str, str]] = None,
+    ) -> str:
         """Atomic single-request Put Blob (used for zero-byte files and transfer_receipt.json)."""
         md5_b64 = base64.b64encode(hashlib.md5(data).digest()).decode("ascii")
+        headers: Dict[str, str] = {
+            "x-ms-blob-type": "BlockBlob",
+            "Content-Length": str(len(data)),
+            "Content-MD5": md5_b64,
+            "Content-Type": content_type,
+        }
+        if metadata:
+            for k, v in metadata.items():
+                if v:
+                    headers[f"x-ms-meta-{k}"] = v
         resp = self._request_with_retry(
             "PUT",
             rel_path,
-            headers={
-                "x-ms-blob-type": "BlockBlob",
-                "Content-Length": str(len(data)),
-                "Content-MD5": md5_b64,
-                "Content-Type": content_type,
-            },
+            headers=headers,
             body=data,
         )
         if resp.status not in (200, 201):
@@ -2039,6 +2084,7 @@ class AzureBlobTargetClient:
         *,
         blob_md5_b64: Optional[str] = None,
         content_type: str,
+        metadata: Optional[Mapping[str, str]] = None,
     ) -> None:
         latest_xml = "".join(f"<Latest>{bid}</Latest>" for bid in block_ids_b64)
         xml_bytes = (
@@ -2051,6 +2097,10 @@ class AzureBlobTargetClient:
         }
         if blob_md5_b64 is not None:
             headers["x-ms-blob-content-md5"] = blob_md5_b64
+        if metadata:
+            for k, v in metadata.items():
+                if v:
+                    headers[f"x-ms-meta-{k}"] = v
         resp = self._request_with_retry(
             "PUT",
             rel_path,
@@ -2184,11 +2234,123 @@ def _expected_source_md5_b64(
         norm = _normalize_md5_b64(source_meta.content_md5)
         if norm is not None:
             return norm
-    if manifest_checksum and manifest_checksum.get("algorithm") == "content_md5":
-        norm = _normalize_md5_b64(manifest_checksum.get("value"))
-        if norm is not None:
-            return norm
+    if manifest_checksum:
+        algo = manifest_checksum.get("algorithm")
+        val = (manifest_checksum.get("value") or "").strip()
+        if algo == "content_md5":
+            norm = _normalize_md5_b64(val)
+            if norm is not None:
+                return norm
+        if algo == "etag":
+            clean_exp = val.strip('"')
+            if len(clean_exp) == 32 and all(c in "0123456789abcdefABCDEF" for c in clean_exp):
+                if source_meta is not None and source_meta.etag:
+                    clean_src = source_meta.etag.strip().strip('"')
+                    if clean_src.lower() == clean_exp.lower():
+                        return base64.b64encode(bytes.fromhex(clean_src)).decode("ascii")
+                elif source_meta is None:
+                    return base64.b64encode(bytes.fromhex(clean_exp)).decode("ascii")
     return None
+
+
+def _verified_source_metadata_tags(
+    source_meta: Optional[SourceObjectMeta],
+    manifest_checksum: Optional[Mapping[str, str]],
+) -> Dict[str, str]:
+    """Build x-ms-meta-ico_* tags strictly from checksums corroborated by verified source metadata."""
+    if source_meta is None:
+        return {}
+    tags: Dict[str, str] = {}
+    if source_meta.sha256_full_object:
+        sha_hex = _normalize_sha256_hex(source_meta.sha256_full_object)
+        if sha_hex:
+            tags["ico_sha256"] = sha_hex
+    if source_meta.sha256_composite and source_meta.sha256_composite.strip():
+        tags["ico_sha256_composite"] = source_meta.sha256_composite.strip()
+    if source_meta.crc32c and source_meta.crc32c.strip():
+        tags["ico_crc32c"] = source_meta.crc32c.strip()
+    algo = manifest_checksum.get("algorithm") if manifest_checksum else None
+    if algo == "etag" and source_meta.etag and source_meta.etag.strip():
+        tags["ico_etag"] = source_meta.etag.strip().strip('"')
+    if tags:
+        tags["ico_checksum_verified"] = "true"
+    return tags
+
+
+def _is_remote_cloud_blob_verified(
+    remote: RemoteBlobInfo,
+    *,
+    role: str,
+    expected_bytes: int,
+    manifest_checksum: Optional[Mapping[str, str]],
+    source_meta: Optional[SourceObjectMeta],
+    source_kind: str,
+    expected_md5_b64: Optional[str],
+) -> Tuple[bool, str, Optional[str]]:
+    """Verify an existing ADLS Gen2 blob via HEAD for cloud skip-verified resume.
+
+    NEVER skips on existence, byte length alone, or unverified metadata.
+    Returns ``(ok, verification_method, computed_sha256)``.
+    """
+    if remote.content_length != expected_bytes:
+        return False, "", None
+
+    meta_verified = remote.metadata.get("ico_checksum_verified", "").lower() == "true"
+    verified_sha256 = remote.metadata.get("ico_sha256") if meta_verified else None
+
+    if expected_bytes == 0:
+        if remote.content_md5 is not None and remote.content_md5 == _EMPTY_MD5_B64:
+            return True, "head_bytes_and_content_md5", _EMPTY_SHA256_HEX
+        return False, "", None
+
+    # Auxiliary artifacts must always supply a verified computed_sha256.
+    if role == "auxiliary":
+        if (
+            expected_md5_b64 is not None
+            and remote.content_md5 is not None
+            and remote.content_md5 == expected_md5_b64
+            and meta_verified
+            and verified_sha256
+        ):
+            return True, "head_bytes_and_content_md5", verified_sha256
+        return False, "", None
+
+    algo = manifest_checksum.get("algorithm") if manifest_checksum else None
+    expected_val = (manifest_checksum.get("value") or "").strip() if manifest_checksum else ""
+
+    if _requires_streaming_for_checksum(manifest_checksum, source_meta, source_kind, expected_bytes):
+        if not meta_verified or remote.content_md5 is None:
+            return False, "", None
+        if expected_md5_b64 is not None and remote.content_md5 != expected_md5_b64:
+            return False, "", None
+        expected_hex = _normalize_sha256_hex(expected_val)
+        if expected_hex and remote.metadata.get("ico_sha256", "").lower() == expected_hex:
+            return True, "head_bytes_and_verified_meta_sha256", expected_hex
+        return False, "", None
+
+    if expected_md5_b64 is not None:
+        if remote.content_md5 is not None and remote.content_md5 == expected_md5_b64:
+            return True, "head_bytes_and_content_md5", verified_sha256
+        return False, "", None
+
+    if not meta_verified:
+        return False, "", None
+
+    if algo in ("sha256", "sha256_full_object") and expected_val:
+        expected_hex = _normalize_sha256_hex(expected_val)
+        if expected_hex and remote.metadata.get("ico_sha256", "").lower() == expected_hex:
+            return True, "head_bytes_and_verified_meta_sha256", expected_hex
+    elif algo == "sha256_composite" and expected_val:
+        if remote.metadata.get("ico_sha256_composite", "") == expected_val:
+            return True, "head_bytes_and_verified_meta_sha256_composite", verified_sha256
+    elif algo == "crc32c" and expected_val:
+        if remote.metadata.get("ico_crc32c", "") == expected_val:
+            return True, "head_bytes_and_verified_meta_crc32c", verified_sha256
+    elif algo == "etag" and expected_val:
+        if remote.metadata.get("ico_etag", "").strip('"').lower() == expected_val.strip('"').lower():
+            return True, "head_bytes_and_verified_meta_etag", verified_sha256
+
+    return False, "", None
 
 
 def _requires_streaming_for_checksum(
@@ -2298,43 +2460,25 @@ def _transfer_single_file(
     algo = manifest_checksum["algorithm"] if manifest_checksum else None
     expected_md5_b64 = _expected_source_md5_b64(source_meta, manifest_checksum)
 
-    # 1. Under rcw (HEAD supported), attempt skip-verified resume (NEVER skip on existence alone)
+    # 1. Under rcw (HEAD supported), attempt skip-verified resume (NEVER skip on existence or size alone)
     if client.head_supported:
         remote = client.head_blob(rel_path)
-        if remote is not None:
-            remote_bytes, remote_md5 = remote
-            if remote_bytes == expected_bytes:
-                if source_kind == "local":
-                    if remote_md5 is not None:
-                        local_bytes, local_md5_b64, local_md5_hex, local_sha256 = _hash_stream(
-                            chunk_provider()
+        if remote is not None and remote.content_length == expected_bytes:
+            if source_kind == "local":
+                if remote.content_md5 is not None:
+                    local_bytes, local_md5_b64, local_md5_hex, local_sha256 = _hash_stream(
+                        chunk_provider()
+                    )
+                    if local_bytes != expected_bytes:
+                        raise _CliExit(
+                            1,
+                            f"ERROR: Source byte count mismatch for {rel_path}: "
+                            f"expected {expected_bytes}, read {local_bytes}.",
                         )
-                        if local_bytes != expected_bytes:
-                            raise _CliExit(
-                                1,
-                                f"ERROR: Source byte count mismatch for {rel_path}: "
-                                f"expected {expected_bytes}, read {local_bytes}.",
-                            )
-                        _verify_manifest_checksum(
-                            rel_path, manifest_checksum, local_md5_b64, local_md5_hex, local_sha256
-                        )
-                        if remote_md5 == local_md5_b64:
-                            return {
-                                "path": rel_path,
-                                "role": role,
-                                "dataset": dataset_name,
-                                "bytes": expected_bytes,
-                                "transport": "skipped_verified",
-                                "manifest_checksum": manifest_checksum,
-                                "target_content_md5": remote_md5,
-                                "computed_sha256": local_sha256,
-                                "verification_method": "head_bytes_and_content_md5",
-                                "verified": True,
-                            }
-                elif expected_md5_b64 is not None and not _requires_streaming_for_checksum(
-                    manifest_checksum, source_meta, source_kind, expected_bytes
-                ):
-                    if remote_md5 is not None and remote_md5 == expected_md5_b64:
+                    _verify_manifest_checksum(
+                        rel_path, manifest_checksum, local_md5_b64, local_md5_hex, local_sha256
+                    )
+                    if remote.content_md5 == local_md5_b64:
                         return {
                             "path": rel_path,
                             "role": role,
@@ -2342,30 +2486,22 @@ def _transfer_single_file(
                             "bytes": expected_bytes,
                             "transport": "skipped_verified",
                             "manifest_checksum": manifest_checksum,
-                            "target_content_md5": remote_md5,
-                            "computed_sha256": None,
+                            "target_content_md5": remote.content_md5,
+                            "computed_sha256": local_sha256,
                             "verification_method": "head_bytes_and_content_md5",
                             "verified": True,
                         }
-                elif expected_bytes == 0 and (remote_md5 is None or remote_md5 == _EMPTY_MD5_B64):
-                    return {
-                        "path": rel_path,
-                        "role": role,
-                        "dataset": dataset_name,
-                        "bytes": 0,
-                        "transport": "skipped_verified",
-                        "manifest_checksum": manifest_checksum,
-                        "target_content_md5": remote_md5 or _EMPTY_MD5_B64,
-                        "computed_sha256": _EMPTY_SHA256_HEX,
-                        "verification_method": "head_bytes_and_content_md5",
-                        "verified": True,
-                    }
-                elif expected_bytes > 0 and algo in (
-                    "sha256_full_object",
-                    "sha256_composite",
-                    "etag",
-                    "crc32c",
-                ):
+            else:
+                verified_ok, verify_method, verified_sha256 = _is_remote_cloud_blob_verified(
+                    remote,
+                    role=role,
+                    expected_bytes=expected_bytes,
+                    manifest_checksum=manifest_checksum,
+                    source_meta=source_meta,
+                    source_kind=source_kind,
+                    expected_md5_b64=expected_md5_b64,
+                )
+                if verified_ok:
                     return {
                         "path": rel_path,
                         "role": role,
@@ -2373,9 +2509,9 @@ def _transfer_single_file(
                         "bytes": expected_bytes,
                         "transport": "skipped_verified",
                         "manifest_checksum": manifest_checksum,
-                        "target_content_md5": remote_md5,
-                        "computed_sha256": None,
-                        "verification_method": f"head_bytes_and_source_{algo}",
+                        "target_content_md5": remote.content_md5,
+                        "computed_sha256": verified_sha256,
+                        "verification_method": verify_method,
                         "verified": True,
                     }
 
@@ -2397,7 +2533,11 @@ def _transfer_single_file(
         _verify_manifest_checksum(
             rel_path, manifest_checksum, computed_md5_b64, computed_md5_hex, computed_sha256
         )
-        client.put_blob(rel_path, b"", content_type=content_type)
+        empty_meta: Dict[str, str] = {
+            "ico_sha256": computed_sha256,
+            "ico_checksum_verified": "true",
+        }
+        client.put_blob(rel_path, b"", content_type=content_type, metadata=empty_meta)
         transport_used = "put_blob_empty"
     elif copy_source_url_provider is not None and not _requires_streaming_for_checksum(
         manifest_checksum, source_meta, source_kind, expected_bytes
@@ -2432,11 +2572,13 @@ def _transfer_single_file(
             offset = end + 1
             block_index += 1
 
+        verified_meta = _verified_source_metadata_tags(source_meta, manifest_checksum)
         client.put_block_list(
             rel_path,
             block_ids,
             blob_md5_b64=expected_md5_b64,
             content_type=content_type,
+            metadata=verified_meta or None,
         )
 
         # Post-copy verification for server-side copy
@@ -2447,28 +2589,27 @@ def _transfer_single_file(
                     1,
                     f"ERROR: Post-copy HEAD verification failed: {rel_path} not found at target.",
                 )
-            post_bytes, post_md5 = post
-            if post_bytes != expected_bytes:
+            if post.content_length != expected_bytes:
                 raise _CliExit(
                     1,
                     f"ERROR: Post-copy Content-Length mismatch for {rel_path}: "
-                    f"expected {expected_bytes}, target reported {post_bytes}.",
+                    f"expected {expected_bytes}, target reported {post.content_length}.",
                 )
             if expected_md5_b64 is not None:
-                if post_md5 is None:
+                if post.content_md5 is None:
                     raise _CliExit(
                         1,
                         f"ERROR: Post-copy HEAD verification failed for {rel_path}: "
                         f"target omitted Content-MD5 (expected {expected_md5_b64}).",
                     )
-                if post_md5 != expected_md5_b64:
+                if post.content_md5 != expected_md5_b64:
                     raise _CliExit(
                         1,
                         f"ERROR: Post-copy Content-MD5 mismatch for {rel_path}: "
-                        f"expected {expected_md5_b64}, target reported {post_md5}.",
+                        f"expected {expected_md5_b64}, target reported {post.content_md5}.",
                     )
-            target_md5 = post_md5
-            md5_verified = expected_md5_b64 is not None and post_md5 == expected_md5_b64
+            target_md5 = post.content_md5
+            md5_verified = expected_md5_b64 is not None and post.content_md5 == expected_md5_b64
             verification_method = _server_side_verification_method(
                 algo, head_supported=True, md5_verified=md5_verified
             )
@@ -2529,11 +2670,15 @@ def _transfer_single_file(
         _verify_manifest_checksum(
             rel_path, manifest_checksum, computed_md5_b64, computed_md5_hex, computed_sha256
         )
+        stream_meta = _verified_source_metadata_tags(source_meta, manifest_checksum)
+        stream_meta["ico_sha256"] = computed_sha256
+        stream_meta["ico_checksum_verified"] = "true"
         client.put_block_list(
             rel_path,
             block_ids,
             blob_md5_b64=computed_md5_b64,
             content_type=content_type,
+            metadata=stream_meta,
         )
         transport_used = "stream_put_block"
 
@@ -2545,20 +2690,25 @@ def _transfer_single_file(
                 1,
                 f"ERROR: Post-upload HEAD verification failed: {rel_path} not found at target.",
             )
-        post_bytes, post_md5 = post
-        if post_bytes != expected_bytes:
+        if post.content_length != expected_bytes:
             raise _CliExit(
                 1,
                 f"ERROR: Post-upload Content-Length mismatch for {rel_path}: "
-                f"expected {expected_bytes}, target reported {post_bytes}.",
+                f"expected {expected_bytes}, target reported {post.content_length}.",
             )
-        if post_md5 is not None and post_md5 != computed_md5_b64:
+        if post.content_md5 is None:
+            raise _CliExit(
+                1,
+                f"ERROR: Post-upload HEAD verification failed for {rel_path}: "
+                f"target omitted Content-MD5 (expected {computed_md5_b64}).",
+            )
+        if post.content_md5 != computed_md5_b64:
             raise _CliExit(
                 1,
                 f"ERROR: Post-upload Content-MD5 mismatch for {rel_path}: "
-                f"expected {computed_md5_b64}, target reported {post_md5}.",
+                f"expected {computed_md5_b64}, target reported {post.content_md5}.",
             )
-        target_md5 = post_md5 if post_md5 is not None else computed_md5_b64
+        target_md5 = post.content_md5
         verification_method = _streaming_verification_method(algo, head_supported=True)
     else:
         target_md5 = computed_md5_b64
@@ -2645,6 +2795,14 @@ def _check_cloud_shell_streaming_guard(
                 2,
                 f"ERROR: Transfer aborted by user due to {cloud_shell} > 5 GiB streaming timeout risk.",
             )
+    else:
+        raise _CliExit(
+            2,
+            f"ERROR: Refusing to stream {gib:.2f} GiB (> 5 GiB threshold) inside {cloud_shell} "
+            "in non-interactive / non-TTY mode due to session/idle timeout risk. "
+            "Run from a local workstation, enable server-side copy (e.g. --gcs-sign-sa), "
+            "use Intellibold-initiated Pull (ico-bridge pull), or confirm interactively in a TTY.",
+        )
 
 
 def execute_transfer(
@@ -2723,7 +2881,7 @@ def execute_transfer(
     elif streaming_checksum_paths:
         has_server_side_files = any(
             e["bytes"] > 0 and e["path"] not in streaming_checksum_paths for e in dataset_files
-        ) or any(sz > 0 for sz in auxiliary_sizes.values())
+        )
         resolved_transport = "mixed" if has_server_side_files else "stream_put_block"
     else:
         resolved_transport = "put_block_from_url"
@@ -2737,14 +2895,15 @@ def execute_transfer(
             total_bytes=total_data_bytes, args=args, rt=rt, logger=logger
         )
         cloud_shell_guard_checked = True
-    elif streaming_checksum_paths:
-        streaming_checksum_bytes = sum(
-            e["bytes"] for e in dataset_files if e["path"] in streaming_checksum_paths
+    else:
+        planned_stream_bytes = (
+            sum(e["bytes"] for e in dataset_files if e["path"] in streaming_checksum_paths)
+            + total_aux_bytes
         )
         _check_cloud_shell_streaming_guard(
-            total_bytes=streaming_checksum_bytes, args=args, rt=rt, logger=logger
+            total_bytes=planned_stream_bytes, args=args, rt=rt, logger=logger
         )
-        if streaming_checksum_bytes > CLOUD_SHELL_STREAM_WARN_BYTES:
+        if planned_stream_bytes > CLOUD_SHELL_STREAM_WARN_BYTES:
             cloud_shell_guard_checked = True
 
     if args.dry_run:
@@ -2837,17 +2996,26 @@ def execute_transfer(
         receipt_files.append(rec)
         data_receipt_files.append(rec)
 
-    # Phase 2: Listed auxiliary handoff.artifacts (excluding manifest.json)
+    # Phase 2: Always stream auxiliary handoff.artifacts (excluding manifest.json) so computed_sha256 is populated
     for aux_path in validated["auxiliary_paths"]:
-        rec = _transfer_with_fallback(
+        aux_size = auxiliary_sizes[aux_path]
+        rec = _transfer_single_file(
+            client=client,
             rel_path=aux_path,
             role="auxiliary",
             dataset_name=None,
-            expected_bytes=auxiliary_sizes[aux_path],
+            expected_bytes=aux_size,
             manifest_checksum=None,
+            chunk_provider=lambda p=aux_path, sz=aux_size: source_adapter.iter_chunks(
+                p, block_size_bytes, expected_size=sz
+            ),
+            block_size_bytes=block_size_bytes,
+            source_kind=source_adapter.source_kind,
+            source_meta=source_metas[aux_path],
+            copy_source_url_provider=None,
+            copy_block_size_bytes=copy_block_size_bytes,
         )
         receipt_files.append(rec)
-        data_receipt_files.append(rec)
 
     # Phase 3: manifest.json unchanged (schema_version: "2.0") from already-validated bytes
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
@@ -2929,10 +3097,17 @@ def execute_transfer(
     )
     if client.head_supported:
         post_r = client.head_blob("transfer_receipt.json")
-        if post_r is None or post_r[0] != len(receipt_bytes) or (
-            post_r[1] is not None and post_r[1] != receipt_md5
+        if (
+            post_r is None
+            or post_r.content_length != len(receipt_bytes)
+            or post_r.content_md5 is None
+            or post_r.content_md5 != receipt_md5
         ):
-            raise _CliExit(1, "ERROR: Post-upload HEAD verification failed for transfer_receipt.json.")
+            raise _CliExit(
+                1,
+                "ERROR: Post-upload HEAD verification failed for transfer_receipt.json "
+                "(missing or mismatched Content-Length / Content-MD5).",
+            )
 
     if args.receipt_out:
         out_path = Path(args.receipt_out)

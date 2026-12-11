@@ -116,7 +116,7 @@ See [TRANSFER.md](TRANSFER.md) for full runbooks and `transfer_receipt.json` (`s
   - Push a multi-part S3 run via `--require-server-side` and `--target-sas-file`, confirming zero CloudShell `$HOME` disk usage and `transport: "put_block_from_url"` in `transfer_receipt.json`.
   - Interrupt mid-run and re-run with an `rcw` target SAS to confirm skip-verified resume (`skipped_verified_files > 0`).
 - [ ] **Azure Cloud Shell Blob → ADLS Gen2 (`scripts/ico_push.sh`)**
-  - Push a staged Azure Blob run using `az storage blob generate-sas --as-user --auth-mode login` (no static keys), verifying `cw` graceful degrade and `rcw` resume.
+  - Push a staged Azure Blob run using `az storage container generate-sas --as-user --auth-mode login` (no static keys), verifying `cw` graceful degrade and `rcw` resume.
 - [ ] **GCP Cloud Shell GCS → ADLS Gen2 (`scripts/ico_push.sh`)**
   - Verify keyless server-side copy with `--gcs-sign-sa "<GCS_SIGNING_SA>"` (`transport: "put_block_from_url"`) and automatic bounded-RAM streaming fallback (`gcloud storage cat`) when `--gcs-sign-sa` is omitted.
 - [ ] **Local Direct Mode → ADLS Gen2 (`scripts/ico_push.sh`)**
