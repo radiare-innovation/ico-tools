@@ -339,7 +339,40 @@ class RepoContractsTest(unittest.TestCase):
         self.assertIn("v1.0.0", text)
         self.assertIn("LIMITATIONS.md", text)
         self.assertIn("MANIFEST_SCHEMA.md", text)
+        self.assertIn("TRANSFER.md", text)
         self.assertIn("TESTING.md", text)
+
+    def test_transfer_doc_and_navigation_cross_links(self) -> None:
+        transfer_path = REPO_ROOT / "TRANSFER.md"
+        self.assertTrue(transfer_path.is_file(), "TRANSFER.md must exist at repository root")
+        transfer_text = transfer_path.read_text(encoding="utf-8")
+        self.assertIn("SPDX-License-Identifier: Apache-2.0", transfer_text)
+        for required in (
+            "scripts/ico_push.sh",
+            "ico-bridge pull",
+            "transfer_receipt.json",
+            '"1.0"',
+            "ADLS Gen2",
+            "OneLake",
+            "source_cleanup_not_performed",
+            "--gcs-sign-sa",
+            "--require-server-side",
+            "--allow-partial",
+            "--allow-channel-partner",
+            "ICO_TARGET_SAS_URL",
+        ):
+            self.assertIn(required, transfer_text, f"TRANSFER.md must document {required!r}")
+
+        for rel_path in ("bridge/README.md", "SECURITY.md", "AGENTS.md", "TESTING.md"):
+            doc_text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn("TRANSFER.md", doc_text, f"{rel_path} must link to TRANSFER.md")
+
+        bridge_readme = (REPO_ROOT / "bridge" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("ico-bridge pull", bridge_readme)
+
+        testing_text = (REPO_ROOT / "TESTING.md").read_text(encoding="utf-8")
+        self.assertIn("OneLake", testing_text)
+        self.assertIn("ico-bridge pull", testing_text)
 
     def test_scripts_never_execute_mutating_iam_or_storage_provisioning(self) -> None:
         scripts_dir = REPO_ROOT / "scripts"

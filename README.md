@@ -29,6 +29,7 @@ The tools are intended to be executed by the **Customer** in the **Customer**'s 
 
 - [LIMITATIONS.md](LIMITATIONS.md) — **Customer**-facing reference for all 33 canonical `<HYPERSCALER>_*` limitation codes and 34 `doc_anchor` targets (why they occur and how to remediate or backfill).
 - [MANIFEST_SCHEMA.md](MANIFEST_SCHEMA.md) — Public `manifest.json` (`schema_version: "2.0"`) contract and canonical 20-ID `schema_profile` registry.
+- [TRANSFER.md](TRANSFER.md) — Customer & operator transfer guide (`scripts/ico_push.sh`, `ico-bridge pull`, ADLS Gen2 / Microsoft Fabric OneLake Shortcut architecture, and `transfer_receipt.json` `schema_version: "1.0"` reference).
 - [TESTING.md](TESTING.md) — Tier 1 local/CI verification commands, shared test harness extension contract, and Tier 2 manual Cloud Shell verification checklist.
 
 ### Amazon Web Services (`scripts/aws_collect.sh`)
@@ -170,7 +171,7 @@ bash scripts/gcp_collect.sh --resume gs://example-staging-bucket/ico-export/<run
 - **Amazon Web Services:** Validates CUR 2.0 / Legacy CUR Parquet without materializing a legacy CSV, explicitly casts all 5 `String`-typed rate columns, RI unit/count fields, and `savings_plan_amortized_upfront_commitment_for_billing_period` to `DECIMAL(38,9)` and all 4 `String`-typed RI/SP dates to `TIMESTAMP`, enforces unblended vs. net-unblended and commitment anti-double-counting checks, ties out `(billing_period, bill_invoice_id)` against `invoice_summaries` (`<= 0.01%` or `<= $0.05 / R$ 0.10`), warns on `AWS_CUR_MANUAL_DISCOUNT_COMPAT`, and isolates directional Cost Explorer runs (`aws.ce.monthly_fallback.v2`) from **Invoice** tie-out.
 - **Reconciliation Sign-Off Pack Summary:** Writes `reconciliation_summary.json` surfacing tie-out deltas, `limitations[]`, `coverage_gaps[]`, and **Channel Partner** warnings verbatim across Azure, GCP, and AWS.
 
-See [bridge/README.md](bridge/README.md) for installation (`pip install -e ./bridge`), usage, and `pytest` verification instructions.
+See [bridge/README.md](bridge/README.md) for installation (`pip install -e ./bridge`), usage (`ico-bridge` and `ico-bridge pull`), and `pytest` verification instructions, and [TRANSFER.md](TRANSFER.md) for end-to-end transfer runbooks (`scripts/ico_push.sh`, zero-static-key pull grants, and `transfer_receipt.json` `schema_version: "1.0"`).
 
 ## Customer data and privacy position
 

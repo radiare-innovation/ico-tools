@@ -107,3 +107,20 @@ Execute once against private validation accounts after collector PRs merge and b
   - Stage a temporary `5.1 GB` test object to verify `>= 5 GB` multipart `aws s3 cp` branching and `sha256_composite` / `etag` recording (delete temporary object immediately after).
   - Stage a temporary `550 MB` object to verify the direct-mode `500 MB` + `2×` disk hard gate exits `2` cleanly (delete temporary object immediately after).
   - Run a storage-mode CUR snapshot in a real browser AWS CloudShell, force-disconnect mid-run, and verify `--resume <dest>/<run_id>` completes cleanly with `< 50 MB` peak `$HOME` usage and zero paid Cost Explorer API calls.
+
+### Transfer & ADLS Gen2 / Fabric OneLake Live Checks
+
+See [TRANSFER.md](TRANSFER.md) for full runbooks and `transfer_receipt.json` (`schema_version: "1.0"`) verification rules:
+
+- [ ] **AWS CloudShell S3 → ADLS Gen2 (`scripts/ico_push.sh`)**
+  - Push a multi-part S3 run via `--require-server-side` and `--target-sas-file`, confirming zero CloudShell `$HOME` disk usage and `transport: "put_block_from_url"` in `transfer_receipt.json`.
+  - Interrupt mid-run and re-run with an `rcw` target SAS to confirm skip-verified resume (`skipped_verified_files > 0`).
+- [ ] **Azure Cloud Shell Blob → ADLS Gen2 (`scripts/ico_push.sh`)**
+  - Push a staged Azure Blob run using `az storage blob generate-sas --as-user --auth-mode login` (no static keys), verifying `cw` graceful degrade and `rcw` resume.
+- [ ] **GCP Cloud Shell GCS → ADLS Gen2 (`scripts/ico_push.sh`)**
+  - Verify keyless server-side copy with `--gcs-sign-sa "<GCS_SIGNING_SA>"` (`transport: "put_block_from_url"`) and automatic bounded-RAM streaming fallback (`gcloud storage cat`) when `--gcs-sign-sa` is omitted.
+- [ ] **Local Direct Mode → ADLS Gen2 (`scripts/ico_push.sh`)**
+  - Push a local `--mode direct` directory and verify `transfer_receipt.json` (`direction: "customer_push"`, `source_cleanup_not_performed: true`).
+- [ ] **ADLS Gen2 + Microsoft Fabric OneLake Shortcut Arrival & Grant Revocation (`ico-bridge pull`)**
+  - Run `ico-bridge pull` into both `--dest-dir` (followed by `ico-bridge` reconciliation) and the private ADLS Gen2 landing container mounted as a **Microsoft Fabric OneLake Shortcut**.
+  - Confirm `transfer_receipt.json` (`schema_version: "1.0"`) arrives strictly last, triggers the downstream Fabric ingestion check, and all temporary Customer pull grants (`aws iam delete-role`, `az storage account revoke-delegation-keys`, `gcloud storage buckets remove-iam-policy-binding`) are revoked immediately after.
