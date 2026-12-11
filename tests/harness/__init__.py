@@ -46,9 +46,11 @@ from tests.harness.registries import (
 from tests.harness.runtime import (
     CmdCall,
     CmdResult,
+    CmdStream,
     FakeRuntime,
     HttpCall,
     HttpResponse,
+    StreamCmdCall,
 )
 
 __all__ = [
@@ -72,10 +74,12 @@ __all__ = [
     "VALID_SEVERITIES",
     "CmdCall",
     "CmdResult",
+    "CmdStream",
     "FakeRuntime",
     "HttpCall",
     "HttpResponse",
     "LimitationSpec",
+    "StreamCmdCall",
     "assert_valid_manifest_v2",
     "extract_doc_anchors",
     "extract_embedded_python",
