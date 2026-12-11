@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, parse_qsl, quote, urlsplit
 
-from ico_bridge.errors import BridgeUsageError, PullTransferError
+from ico_bridge.errors import BridgeIntegrityError, BridgeUsageError, PullTransferError
 from ico_bridge.pull_runtime import (
     runtime_getenv,
     runtime_is_tty,
@@ -416,17 +416,21 @@ class AzureAdlsTargetClient:
         source_url: str,
         start_byte: int,
         end_byte: int,
+        source_content_md5: Optional[str] = None,
     ) -> None:
         """Stage one server-side block via Put Block From URL (zero bytes through operator)."""
+        req_headers: Dict[str, str] = {
+            "x-ms-copy-source": source_url,
+            "x-ms-source-range": f"bytes={start_byte}-{end_byte}",
+            "Content-Length": "0",
+        }
+        if source_content_md5:
+            req_headers["x-ms-source-content-md5"] = source_content_md5
         resp = self._request_with_retry(
             "PUT",
             rel_path,
             extra_params=[("comp", "block"), ("blockid", block_id_b64)],
-            headers={
-                "x-ms-copy-source": source_url,
-                "x-ms-source-range": f"bytes={start_byte}-{end_byte}",
-                "Content-Length": "0",
-            },
+            headers=req_headers,
             body=b"",
         )
         status = int(getattr(resp, "status", 0))
@@ -439,6 +443,13 @@ class AzureAdlsTargetClient:
         err_code_lower = err_code.lower()
         snippet = sanitize_text(body[:512].decode("utf-8", errors="replace"), self.all_secrets)
         redacted_target = self.target_sas.blob_base_url(self.hyperscaler, self.run_id, rel_path)
+
+        # Data corruption detected by Azure Storage against x-ms-source-content-md5 must hard-fail.
+        if err_code_lower == "md5mismatch":
+            raise BridgeIntegrityError(
+                f"Server-side Put Block From URL MD5 mismatch for {redacted_target} "
+                f"(HTTP {status} {err_code}): {snippet}"
+            )
 
         # Target-side auth/permission failures must NOT silently trigger source-fetch fallback.
         if err_code_lower in (

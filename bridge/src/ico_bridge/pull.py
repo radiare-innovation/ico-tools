@@ -34,6 +34,7 @@ from ico_bridge.pull_sources import (
     AzureBlobSasPullSource,
     GcpGcsPullSource,
     PullSource,
+    SourceObjectMeta,
     sanitize_text,
 )
 from ico_bridge.pull_target import (
@@ -408,47 +409,248 @@ def _guess_content_type(rel_path: str) -> str:
     return "application/octet-stream"
 
 
-def _manifest_comparable_md5_b64(checksum: Optional[Dict[str, Any]]) -> Optional[str]:
-    """Return canonical base64 MD5 when manifest declares content_md5 or single-part hex ETag."""
-    if not isinstance(checksum, dict):
+def _normalize_md5_b64(raw: Optional[str]) -> Optional[str]:
+    """Normalize a 32-char hex or base64 MD5 string into canonical base64, or return None."""
+    if not raw or not raw.strip():
         return None
-    algo = str(checksum.get("algorithm") or "").strip().lower()
-    raw_val = checksum.get("value")
-    val = str(raw_val).strip() if raw_val is not None else ""
-    if not algo or val.lower() in _NON_COMPARABLE_SENTINELS:
-        return None
-    if algo == "content_md5":
-        if _HEX32_RE.match(val):
-            return base64.b64encode(bytes.fromhex(val)).decode("ascii")
-        return val
-    if algo == "etag":
-        clean_etag = val.strip('"')
-        if _HEX32_RE.match(clean_etag):
-            return base64.b64encode(bytes.fromhex(clean_etag)).decode("ascii")
+    val = raw.strip()
+    if _HEX32_RE.match(val):
+        return base64.b64encode(bytes.fromhex(val)).decode("ascii")
+    try:
+        decoded = base64.b64decode(val, validate=True)
+        if len(decoded) == 16:
+            return base64.b64encode(decoded).decode("ascii")
+    except Exception:
+        pass
     return None
 
 
-def _manifest_checksum_metadata(checksum: Optional[Dict[str, Any]]) -> Dict[str, str]:
-    """Build optional x-ms-meta-* tags for non-MD5 checksums so rcw resume can verify them."""
+def _md5_matches(actual: str, expected: str) -> bool:
+    norm_a = _normalize_md5_b64(actual)
+    norm_e = _normalize_md5_b64(expected)
+    if norm_a is not None and norm_e is not None:
+        return norm_a == norm_e
+    return actual.strip() == expected.strip()
+
+
+def _normalize_sha256_hex(raw: Optional[str]) -> Optional[str]:
+    """Normalize a 64-char hex or base64 SHA-256 string into lowercase hex, or return None."""
+    if not raw or not raw.strip():
+        return None
+    val = raw.strip()
+    if _HEX64_RE.match(val):
+        return val.lower()
+    try:
+        decoded = base64.b64decode(val, validate=True)
+        if len(decoded) == 32:
+            return decoded.hex()
+    except Exception:
+        pass
+    return None
+
+
+def _sha256_matches(actual: str, expected: str) -> bool:
+    norm_a = _normalize_sha256_hex(actual)
+    norm_e = _normalize_sha256_hex(expected)
+    if norm_a is not None and norm_e is not None:
+        return norm_a == norm_e
+    return actual.strip() == expected.strip()
+
+
+def _manifest_checksum_parts(checksum: Optional[Dict[str, Any]]) -> Tuple[Optional[str], str]:
+    """Return ``(algo_lower, stripped_value)`` or ``(None, "")`` for missing/non-comparable checksums."""
     if not isinstance(checksum, dict):
-        return {}
+        return None, ""
     algo = str(checksum.get("algorithm") or "").strip().lower()
     raw_val = checksum.get("value")
     val = str(raw_val).strip() if raw_val is not None else ""
     if not algo or val.lower() in _NON_COMPARABLE_SENTINELS:
+        return None, ""
+    return algo, val
+
+
+def _verify_source_metadata(
+    rel_path: str,
+    expected_bytes: Optional[int],
+    manifest_checksum: Optional[Dict[str, Any]],
+    source_meta: SourceObjectMeta,
+) -> None:
+    """Verify source object byte size and declared manifest checksum against cloud metadata before copy."""
+    if expected_bytes is not None and source_meta.size != expected_bytes:
+        raise BridgeIntegrityError(
+            f"Source byte count mismatch for {rel_path}: manifest declares {expected_bytes} bytes, "
+            f"source metadata reports {source_meta.size} bytes."
+        )
+
+    algo, expected = _manifest_checksum_parts(manifest_checksum)
+    if algo is None:
+        return
+
+    if algo == "content_md5":
+        if source_meta.content_md5 is None:
+            raise BridgeIntegrityError(
+                f"Source metadata missing Content-MD5 for {rel_path} "
+                f"(manifest declares content_md5={expected})."
+            )
+        if not _md5_matches(source_meta.content_md5, expected):
+            raise BridgeIntegrityError(
+                f"Source metadata checksum mismatch (content_md5) for {rel_path}: "
+                f"expected {expected}, source reported {source_meta.content_md5}."
+            )
+    elif algo == "sha256_full_object":
+        if source_meta.sha256_full_object is None:
+            raise BridgeIntegrityError(
+                f"Source metadata missing sha256_full_object for {rel_path} "
+                f"(manifest declares sha256_full_object={expected})."
+            )
+        if not _sha256_matches(source_meta.sha256_full_object, expected):
+            raise BridgeIntegrityError(
+                f"Source metadata checksum mismatch (sha256_full_object) for {rel_path}: "
+                f"expected {expected}, source reported {source_meta.sha256_full_object}."
+            )
+    elif algo == "sha256_composite":
+        if source_meta.sha256_composite is None:
+            raise BridgeIntegrityError(
+                f"Source metadata missing sha256_composite for {rel_path} "
+                f"(manifest declares sha256_composite={expected})."
+            )
+        if source_meta.sha256_composite.strip() != expected:
+            raise BridgeIntegrityError(
+                f"Source metadata checksum mismatch (sha256_composite) for {rel_path}: "
+                f"expected {expected}, source reported {source_meta.sha256_composite}."
+            )
+    elif algo == "etag":
+        if source_meta.etag is None:
+            raise BridgeIntegrityError(
+                f"Source metadata missing ETag for {rel_path} (manifest declares etag={expected})."
+            )
+        if source_meta.etag.strip().strip('"').lower() != expected.strip('"').lower():
+            raise BridgeIntegrityError(
+                f"Source metadata checksum mismatch (etag) for {rel_path}: "
+                f"expected {expected}, source reported {source_meta.etag}."
+            )
+    elif algo == "crc32c":
+        if source_meta.crc32c is None:
+            raise BridgeIntegrityError(
+                f"Source metadata missing crc32c for {rel_path} (manifest declares crc32c={expected})."
+            )
+        if source_meta.crc32c.strip() != expected:
+            raise BridgeIntegrityError(
+                f"Source metadata checksum mismatch (crc32c) for {rel_path}: "
+                f"expected {expected}, source reported {source_meta.crc32c}."
+            )
+    elif algo == "sha256":
+        if source_meta.sha256_full_object is not None and not _sha256_matches(
+            source_meta.sha256_full_object, expected
+        ):
+            raise BridgeIntegrityError(
+                f"Source metadata checksum mismatch (sha256) for {rel_path}: "
+                f"expected {expected}, source reported {source_meta.sha256_full_object}."
+            )
+
+
+def _requires_streaming_for_checksum(
+    manifest_checksum: Optional[Dict[str, Any]],
+    source_meta: Optional[SourceObjectMeta],
+    expected_bytes: Optional[int],
+) -> bool:
+    """Return True when a non-empty cloud object declares sha256 without source sha256_full_object."""
+    effective_bytes = (
+        expected_bytes
+        if expected_bytes is not None
+        else (source_meta.size if source_meta is not None else None)
+    )
+    if effective_bytes == 0:
+        return False
+    algo, _expected = _manifest_checksum_parts(manifest_checksum)
+    if algo != "sha256":
+        return False
+    return source_meta is None or source_meta.sha256_full_object is None
+
+
+def _verified_source_md5_b64(
+    source_meta: Optional[SourceObjectMeta],
+    manifest_checksum: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Return canonical base64 MD5 ONLY when corroborated by verified source metadata."""
+    if source_meta is None:
+        return None
+    if source_meta.content_md5:
+        norm = _normalize_md5_b64(source_meta.content_md5)
+        if norm is not None:
+            return norm
+    algo, expected = _manifest_checksum_parts(manifest_checksum)
+    if algo == "etag" and source_meta.etag:
+        clean_src = source_meta.etag.strip().strip('"')
+        clean_exp = expected.strip('"')
+        if _HEX32_RE.match(clean_src) and clean_src.lower() == clean_exp.lower():
+            return base64.b64encode(bytes.fromhex(clean_src)).decode("ascii")
+    return None
+
+
+def _verified_source_metadata_tags(
+    source_meta: Optional[SourceObjectMeta],
+    manifest_checksum: Optional[Dict[str, Any]],
+) -> Dict[str, str]:
+    """Build x-ms-meta-ico_* tags strictly from checksums verified against source metadata."""
+    if source_meta is None:
         return {}
+    tags: Dict[str, str] = {}
+    if source_meta.sha256_full_object:
+        sha_hex = _normalize_sha256_hex(source_meta.sha256_full_object)
+        if sha_hex:
+            tags["ico_sha256"] = sha_hex
+    if source_meta.sha256_composite and source_meta.sha256_composite.strip():
+        tags["ico_sha256_composite"] = source_meta.sha256_composite.strip()
+    if source_meta.crc32c and source_meta.crc32c.strip():
+        tags["ico_crc32c"] = source_meta.crc32c.strip()
+    algo, _expected = _manifest_checksum_parts(manifest_checksum)
+    if algo == "etag" and source_meta.etag and source_meta.etag.strip():
+        tags["ico_etag"] = source_meta.etag.strip().strip('"')
+    if tags:
+        tags["ico_checksum_verified"] = "true"
+    return tags
+
+
+def _server_side_verification_method(
+    manifest_checksum: Optional[Dict[str, Any]],
+    *,
+    head_supported: bool,
+    md5_verified: bool,
+) -> str:
+    """Return a truthful verification_method describing pre-copy and post-copy checks."""
+    algo, _expected = _manifest_checksum_parts(manifest_checksum)
+    if head_supported:
+        if algo == "content_md5":
+            return (
+                "source_content_md5_and_head_bytes_and_content_md5"
+                if md5_verified
+                else "source_content_md5_and_head_bytes"
+            )
+        if algo in ("sha256_full_object", "sha256_composite", "crc32c", "etag"):
+            return (
+                f"source_{algo}_and_head_bytes_and_content_md5"
+                if md5_verified
+                else f"source_{algo}_and_head_bytes"
+            )
+        if algo == "sha256":
+            return (
+                "source_sha256_full_object_and_head_bytes_and_content_md5"
+                if md5_verified
+                else "source_sha256_full_object_and_head_bytes"
+            )
+        return (
+            "source_bytes_and_head_bytes_and_content_md5"
+            if md5_verified
+            else "source_bytes_and_head_bytes"
+        )
+    if algo == "content_md5":
+        return "source_content_md5_and_cw_put_block_list"
+    if algo in ("sha256_full_object", "sha256_composite", "crc32c", "etag"):
+        return f"source_{algo}_and_cw_put_block_list"
     if algo == "sha256":
-        return {"ico_sha256": val.lower()}
-    if algo == "sha256_full_object":
-        if _HEX64_RE.match(val):
-            return {"ico_sha256": val.lower()}
-        try:
-            return {"ico_sha256": base64.b64decode(val).hex()}
-        except Exception:
-            return {"ico_sha256_b64": val}
-    if algo == "crc32c":
-        return {"ico_crc32c": val}
-    return {}
+        return "source_sha256_full_object_and_cw_put_block_list"
+    return "source_metadata_and_cw_put_block_list"
 
 
 def _is_remote_blob_verified(
@@ -456,45 +658,63 @@ def _is_remote_blob_verified(
     expected_bytes: int,
     checksum: Optional[Dict[str, Any]],
     *,
+    source_meta: Optional[SourceObjectMeta] = None,
     known_md5_b64: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Verify an existing ADLS Gen2 blob via HEAD for skip-verified resume.
 
-    NEVER skips on existence or size alone: requires matching Content-Length AND
-    a matching comparable checksum (Content-MD5 or matching x-ms-meta-* checksum).
+    NEVER skips on existence, size alone, or unverified metadata: requires matching
+    Content-Length AND either a matching source-verified Content-MD5 or matching
+    verified x-ms-meta-ico_* checksum metadata (`ico_checksum_verified=true`).
     """
     if remote.content_length != expected_bytes:
         return False, ""
 
-    target_md5 = known_md5_b64 or _manifest_comparable_md5_b64(checksum)
-    if target_md5 is None and expected_bytes == 0:
-        target_md5 = _EMPTY_MD5_B64
+    if expected_bytes == 0:
+        if remote.content_md5 is not None and remote.content_md5 == _EMPTY_MD5_B64:
+            return True, "head_bytes_and_content_md5"
+        return False, ""
+
+    target_md5 = known_md5_b64 or _verified_source_md5_b64(source_meta, checksum)
+    meta_verified = remote.metadata.get("ico_checksum_verified", "").lower() == "true"
+
+    # If the object declares sha256 without source sha256_full_object, require verified
+    # streaming metadata (ico_checksum_verified=true + matching ico_sha256 + Content-MD5).
+    if _requires_streaming_for_checksum(checksum, source_meta, expected_bytes):
+        if not meta_verified or remote.content_md5 is None:
+            return False, ""
+        if target_md5 is not None and remote.content_md5 != target_md5:
+            return False, ""
+        _algo, val = _manifest_checksum_parts(checksum)
+        expected_hex = _normalize_sha256_hex(val)
+        if expected_hex and remote.metadata.get("ico_sha256", "").lower() == expected_hex:
+            return True, "head_bytes_and_verified_meta_sha256"
+        return False, ""
 
     if target_md5 is not None:
         if remote.content_md5 is not None and remote.content_md5 == target_md5:
             return True, "head_bytes_and_content_md5"
         return False, ""
 
-    # Non-MD5 manifest checksums: skip ONLY if target blob carries matching verified metadata.
-    if isinstance(checksum, dict):
-        algo = str(checksum.get("algorithm") or "").strip().lower()
-        raw_val = checksum.get("value")
-        val = str(raw_val).strip() if raw_val is not None else ""
-        if algo == "sha256" and val:
-            if remote.metadata.get("ico_sha256", "").lower() == val.lower():
-                return True, "head_bytes_and_meta_sha256"
-        elif algo == "sha256_full_object" and val:
-            expected_hex = val.lower() if _HEX64_RE.match(val) else ""
-            if not expected_hex:
-                try:
-                    expected_hex = base64.b64decode(val).hex()
-                except Exception:
-                    expected_hex = ""
-            if expected_hex and remote.metadata.get("ico_sha256", "").lower() == expected_hex:
-                return True, "head_bytes_and_meta_sha256"
-        elif algo == "crc32c" and val:
-            if remote.metadata.get("ico_crc32c", "") == val:
-                return True, "head_bytes_and_meta_crc32c"
+    # Non-MD5 manifest checksums: skip ONLY if target blob carries verified metadata
+    # stamped after actual checksum verification (ico_checksum_verified=true).
+    if not meta_verified:
+        return False, ""
+
+    algo, val = _manifest_checksum_parts(checksum)
+    if algo in ("sha256", "sha256_full_object") and val:
+        expected_hex = _normalize_sha256_hex(val)
+        if expected_hex and remote.metadata.get("ico_sha256", "").lower() == expected_hex:
+            return True, "head_bytes_and_verified_meta_sha256"
+    elif algo == "sha256_composite" and val:
+        if remote.metadata.get("ico_sha256_composite", "") == val:
+            return True, "head_bytes_and_verified_meta_sha256_composite"
+    elif algo == "crc32c" and val:
+        if remote.metadata.get("ico_crc32c", "") == val:
+            return True, "head_bytes_and_verified_meta_crc32c"
+    elif algo == "etag" and val:
+        if remote.metadata.get("ico_etag", "").strip('"').lower() == val.strip('"').lower():
+            return True, "head_bytes_and_verified_meta_etag"
 
     return False, ""
 
@@ -561,7 +781,10 @@ def _upload_streaming_to_adls(
     if not ok:
         raise BridgeIntegrityError(reason or f"Streaming verification failed for {rel_path}")
 
-    meta = {"ico_sha256": hashes.sha256_hex}
+    meta: Dict[str, str] = {
+        "ico_sha256": hashes.sha256_hex,
+        "ico_checksum_verified": "true",
+    }
     if hashes.crc32c_b64 is not None:
         meta["ico_crc32c"] = hashes.crc32c_b64
 
@@ -582,24 +805,28 @@ def _upload_streaming_to_adls(
     if client.head_supported:
         post = client.head_blob(rel_path)
         if post is None:
-            raise BridgeIntegrityError(
+            raise PullTransferError(
                 f"Post-upload HEAD verification failed: {rel_path} not found at ADLS target."
             )
         if post.content_length != total_read:
-            raise BridgeIntegrityError(
+            raise PullTransferError(
                 f"Post-upload Content-Length mismatch for {rel_path}: "
                 f"expected {total_read}, target reported {post.content_length}."
             )
-        if post.content_md5 is not None and post.content_md5 != hashes.md5_b64:
-            raise BridgeIntegrityError(
+        if post.content_md5 is None:
+            raise PullTransferError(
+                f"Post-upload HEAD verification failed for {rel_path}: "
+                f"target omitted Content-MD5 (expected {hashes.md5_b64})."
+            )
+        if post.content_md5 != hashes.md5_b64:
+            raise PullTransferError(
                 f"Post-upload Content-MD5 mismatch for {rel_path}: "
                 f"expected {hashes.md5_b64}, target reported {post.content_md5}."
             )
-        if post.content_md5 is not None:
-            target_md5 = post.content_md5
+        target_md5 = post.content_md5
         verification_method = f"{base_method}+head_verified"
     else:
-        verification_method = f"{base_method}+put_md5"
+        verification_method = f"{base_method}+cw_put_md5"
 
     return {
         "path": rel_path,
@@ -623,10 +850,15 @@ def _upload_server_side_to_adls(
     source_url: str,
     expected_bytes: int,
     manifest_checksum: Optional[Dict[str, Any]],
+    source_meta: SourceObjectMeta,
     block_size_bytes: int,
 ) -> Dict[str, Any]:
     """Copy a dataset file directly via chunked Put Block From URL + Put Block List."""
     content_type = _guess_content_type(rel_path)
+    verified_md5_b64 = _verified_source_md5_b64(source_meta, manifest_checksum)
+    verified_meta = _verified_source_metadata_tags(source_meta, manifest_checksum)
+    is_single_block = expected_bytes <= block_size_bytes
+
     block_ids: List[str] = []
     block_index = 0
     offset = 0
@@ -644,22 +876,20 @@ def _upload_server_side_to_adls(
             source_url=source_url,
             start_byte=offset,
             end_byte=end,
+            source_content_md5=(verified_md5_b64 if is_single_block else None),
         )
         block_ids.append(block_id_b64)
         offset = end + 1
         block_index += 1
 
-    known_md5_b64 = _manifest_comparable_md5_b64(manifest_checksum)
-    meta = _manifest_checksum_metadata(manifest_checksum)
     client.put_block_list(
         rel_path,
         block_ids,
         content_type=content_type,
-        blob_md5_b64=known_md5_b64,
-        metadata=meta or None,
+        blob_md5_b64=verified_md5_b64,
+        metadata=verified_meta or None,
     )
 
-    target_md5 = known_md5_b64
     if client.head_supported:
         post = client.head_blob(rel_path)
         if post is None:
@@ -671,28 +901,30 @@ def _upload_server_side_to_adls(
                 f"Post-copy Content-Length mismatch for {rel_path}: "
                 f"expected {expected_bytes}, target reported {post.content_length}."
             )
-        if known_md5_b64 is not None:
+        if verified_md5_b64 is not None:
             if post.content_md5 is None:
                 raise BridgeIntegrityError(
                     f"Post-copy HEAD verification failed for {rel_path}: "
-                    f"target omitted Content-MD5 (expected {known_md5_b64})."
+                    f"target omitted Content-MD5 (expected {verified_md5_b64})."
                 )
-            if post.content_md5 != known_md5_b64:
+            if post.content_md5 != verified_md5_b64:
                 raise BridgeIntegrityError(
                     f"Post-copy Content-MD5 mismatch for {rel_path}: "
-                    f"expected {known_md5_b64}, target reported {post.content_md5}."
+                    f"expected {verified_md5_b64}, target reported {post.content_md5}."
                 )
         target_md5 = post.content_md5
-        verification_method = (
-            "server_side_copy+head_bytes_and_content_md5"
-            if known_md5_b64 is not None and post.content_md5 == known_md5_b64
-            else "server_side_copy+head_bytes"
+        md5_verified = verified_md5_b64 is not None and post.content_md5 == verified_md5_b64
+        verification_method = _server_side_verification_method(
+            manifest_checksum,
+            head_supported=True,
+            md5_verified=md5_verified,
         )
     else:
-        verification_method = (
-            "server_side_copy+manifest_content_md5"
-            if known_md5_b64 is not None
-            else "server_side_copy+manifest_bytes"
+        target_md5 = verified_md5_b64
+        verification_method = _server_side_verification_method(
+            manifest_checksum,
+            head_supported=False,
+            md5_verified=verified_md5_b64 is not None,
         )
 
     return {
@@ -757,7 +989,44 @@ def _run_pull_adls(
             f"{sign_unavailable_reason or 'unsupported source configuration'}"
         )
 
-    planned_transport = "put_block_from_url" if can_sign else "stream_put_block"
+    # Pre-copy source metadata verification across all enumerated dataset files BEFORE any target PUT.
+    source_metas: Dict[str, SourceObjectMeta] = {}
+    streaming_checksum_paths: set[str] = set()
+    dataset_entries_flat: List[Tuple[str, Optional[int], Optional[Dict[str, Any]]]] = []
+    for ds in manifest.get("datasets", []):
+        for f_entry in ds.get("files", []):
+            rel_path = str(f_entry["path"])
+            expected_bytes: Optional[int] = f_entry.get("bytes")
+            checksum = (
+                f_entry.get("checksum") if isinstance(f_entry.get("checksum"), dict) else None
+            )
+            dataset_entries_flat.append((rel_path, expected_bytes, checksum))
+            meta = source.stat_object(rel_path)
+            client.register_secrets(source.secrets_to_redact)
+            _verify_source_metadata(rel_path, expected_bytes, checksum, meta)
+            if _requires_streaming_for_checksum(checksum, meta, expected_bytes):
+                streaming_checksum_paths.add(rel_path)
+            source_metas[rel_path] = meta
+
+    if options.require_server_side and streaming_checksum_paths:
+        raise ServerSideRequiredError(
+            "--require-server-side set, but server-side copy cannot verify manifest sha256 "
+            "checksum without source sha256_full_object metadata for: "
+            f"{', '.join(sorted(streaming_checksum_paths))}."
+        )
+
+    if not can_sign:
+        planned_transport = "stream_put_block"
+    elif streaming_checksum_paths:
+        has_server_side_dataset = any(
+            (eb if eb is not None else source_metas[rp].size) > 0
+            and rp not in streaming_checksum_paths
+            for rp, eb, _ck in dataset_entries_flat
+        )
+        planned_transport = "mixed" if has_server_side_dataset else "stream_put_block"
+    else:
+        planned_transport = "put_block_from_url"
+
     if options.dry_run:
         return PullResult(
             hyperscaler=hyperscaler,
@@ -779,109 +1048,119 @@ def _run_pull_adls(
     dataset_transports_used: set[str] = set()
 
     # Phase 1: Transfer/skip-verify all datasets[].files[]
-    for ds in manifest.get("datasets", []):
-        for f_entry in ds.get("files", []):
-            rel_path = str(f_entry["path"])
-            expected_bytes: Optional[int] = f_entry.get("bytes")
-            checksum = (
-                f_entry.get("checksum") if isinstance(f_entry.get("checksum"), dict) else None
+    for rel_path, expected_bytes, checksum in dataset_entries_flat:
+        source_meta = source_metas[rel_path]
+        effective_bytes = expected_bytes if expected_bytes is not None else source_meta.size
+
+        # 1a. Under rcw (HEAD supported), attempt skip-verified resume (NEVER skip on size alone
+        # or unverified metadata).
+        skipped_entry: Optional[Dict[str, Any]] = None
+        if client.head_supported:
+            remote = client.head_blob(rel_path)
+            if remote is not None:
+                verified_ok, verify_method = _is_remote_blob_verified(
+                    remote,
+                    effective_bytes,
+                    checksum,
+                    source_meta=source_meta,
+                )
+                if verified_ok:
+                    meta_verified = (
+                        remote.metadata.get("ico_checksum_verified", "").lower() == "true"
+                    )
+                    skipped_entry = {
+                        "path": rel_path,
+                        "role": "dataset",
+                        "bytes": effective_bytes,
+                        "transport": "skipped_verified",
+                        "skipped_verified": True,
+                        "manifest_checksum": dict(checksum) if checksum is not None else None,
+                        "target_content_md5": remote.content_md5,
+                        "computed_sha256": (
+                            remote.metadata.get("ico_sha256") if meta_verified else None
+                        ),
+                        "verification_method": verify_method,
+                        "verified": True,
+                    }
+
+        if skipped_entry is not None:
+            receipt_files.append(skipped_entry)
+            dataset_file_count += 1
+            continue
+
+        # 1b. Zero-byte dataset file -> empty Put Blob (verified against manifest checksum).
+        if effective_bytes == 0:
+            rec = _upload_streaming_to_adls(
+                client=client,
+                rel_path=rel_path,
+                role="dataset",
+                chunks=(),
+                expected_bytes=0,
+                manifest_checksum=checksum,
+                block_size_bytes=block_size_bytes,
             )
-
-            # 1a. Under rcw (HEAD supported), attempt skip-verified resume (NEVER skip on size alone).
-            skipped_entry: Optional[Dict[str, Any]] = None
-            if client.head_supported and expected_bytes is not None:
-                remote = client.head_blob(rel_path)
-                if remote is not None:
-                    verified_ok, verify_method = _is_remote_blob_verified(
-                        remote, expected_bytes, checksum
-                    )
-                    if verified_ok:
-                        skipped_entry = {
-                            "path": rel_path,
-                            "role": "dataset",
-                            "bytes": expected_bytes,
-                            "transport": "skipped_verified",
-                            "skipped_verified": True,
-                            "manifest_checksum": dict(checksum) if checksum is not None else None,
-                            "target_content_md5": remote.content_md5,
-                            "computed_sha256": remote.metadata.get("ico_sha256"),
-                            "verification_method": verify_method,
-                            "verified": True,
-                        }
-
-            if skipped_entry is not None:
-                receipt_files.append(skipped_entry)
-                dataset_file_count += 1
-                continue
-
-            # 1b. Zero-byte dataset file -> empty Put Blob (verified against manifest checksum).
-            if expected_bytes == 0:
-                rec = _upload_streaming_to_adls(
-                    client=client,
-                    rel_path=rel_path,
-                    role="dataset",
-                    chunks=(),
-                    expected_bytes=0,
-                    manifest_checksum=checksum,
-                    block_size_bytes=block_size_bytes,
-                )
-                receipt_files.append(rec)
-                dataset_file_count += 1
-                dataset_transports_used.add(rec["transport"])
-                continue
-
-            # 1c. Server-side Put Block From URL (preferred when available & expected_bytes known).
-            rec: Optional[Dict[str, Any]] = None
-            if not server_side_blocked and expected_bytes is not None and expected_bytes > 0:
-                signed_url, sign_err = source.get_signed_source_url(rel_path)
-                client.register_secrets(source.secrets_to_redact)
-                if signed_url is not None:
-                    try:
-                        rec = _upload_server_side_to_adls(
-                            client=client,
-                            rel_path=rel_path,
-                            role="dataset",
-                            source_url=signed_url,
-                            expected_bytes=expected_bytes,
-                            manifest_checksum=checksum,
-                            block_size_bytes=block_size_bytes,
-                        )
-                    except CopySourceBlockedError as exc:
-                        if options.require_server_side:
-                            raise ServerSideRequiredError(
-                                f"--require-server-side set, but server-side copy was blocked: {exc}"
-                            ) from exc
-                        server_side_blocked = True
-                else:
-                    if options.require_server_side:
-                        raise ServerSideRequiredError(
-                            f"--require-server-side set, but failed to mint signed source URL for "
-                            f"{rel_path}: {sign_err or 'signing unavailable'}"
-                        )
-                    server_side_blocked = True
-
-            # 1d. Automatic bounded-RAM in-memory streaming fallback (Put Block + Put Block List).
-            if rec is None:
-                if options.require_server_side:
-                    raise ServerSideRequiredError(
-                        f"--require-server-side set, but {rel_path} requires streaming fallback."
-                    )
-                rec = _upload_streaming_to_adls(
-                    client=client,
-                    rel_path=rel_path,
-                    role="dataset",
-                    chunks=source.iter_chunks(
-                        rel_path, block_size_bytes, expected_bytes=expected_bytes
-                    ),
-                    expected_bytes=expected_bytes,
-                    manifest_checksum=checksum,
-                    block_size_bytes=block_size_bytes,
-                )
-                client.register_secrets(source.secrets_to_redact)
-
             receipt_files.append(rec)
             dataset_file_count += 1
             dataset_transports_used.add(rec["transport"])
+            continue
+
+        # 1c. Server-side Put Block From URL (preferred when available & checksum is metadata-verifiable).
+        rec: Optional[Dict[str, Any]] = None
+        if (
+            not server_side_blocked
+            and rel_path not in streaming_checksum_paths
+            and effective_bytes > 0
+        ):
+            signed_url, sign_err = source.get_signed_source_url(rel_path)
+            client.register_secrets(source.secrets_to_redact)
+            if signed_url is not None:
+                try:
+                    rec = _upload_server_side_to_adls(
+                        client=client,
+                        rel_path=rel_path,
+                        role="dataset",
+                        source_url=signed_url,
+                        expected_bytes=effective_bytes,
+                        manifest_checksum=checksum,
+                        source_meta=source_meta,
+                        block_size_bytes=block_size_bytes,
+                    )
+                except CopySourceBlockedError as exc:
+                    if options.require_server_side:
+                        raise ServerSideRequiredError(
+                            f"--require-server-side set, but server-side copy was blocked: {exc}"
+                        ) from exc
+                    server_side_blocked = True
+            else:
+                if options.require_server_side:
+                    raise ServerSideRequiredError(
+                        f"--require-server-side set, but failed to mint signed source URL for "
+                        f"{rel_path}: {sign_err or 'signing unavailable'}"
+                    )
+                server_side_blocked = True
+
+        # 1d. Automatic bounded-RAM in-memory streaming fallback (Put Block + Put Block List).
+        if rec is None:
+            if options.require_server_side:
+                raise ServerSideRequiredError(
+                    f"--require-server-side set, but {rel_path} requires streaming fallback."
+                )
+            rec = _upload_streaming_to_adls(
+                client=client,
+                rel_path=rel_path,
+                role="dataset",
+                chunks=source.iter_chunks(
+                    rel_path, block_size_bytes, expected_bytes=effective_bytes
+                ),
+                expected_bytes=effective_bytes,
+                manifest_checksum=checksum,
+                block_size_bytes=block_size_bytes,
+            )
+            client.register_secrets(source.secrets_to_redact)
+
+        receipt_files.append(rec)
+        dataset_file_count += 1
+        dataset_transports_used.add(rec["transport"])
 
     # Phase 2: Stream auxiliary handoff.artifacts (excluding manifest.json), computing SHA-256 on upload
     handoff = manifest.get("handoff") if isinstance(manifest.get("handoff"), dict) else {}
@@ -1023,13 +1302,24 @@ def _run_pull_adls(
     )
     if client.head_supported:
         post_r = client.head_blob("transfer_receipt.json")
-        if (
-            post_r is None
-            or post_r.content_length != len(receipt_bytes)
-            or (post_r.content_md5 is not None and post_r.content_md5 != receipt_md5)
-        ):
-            raise BridgeIntegrityError(
-                "Post-upload HEAD verification failed for transfer_receipt.json."
+        if post_r is None:
+            raise PullTransferError(
+                "Post-upload HEAD verification failed: transfer_receipt.json not found at ADLS target."
+            )
+        if post_r.content_length != len(receipt_bytes):
+            raise PullTransferError(
+                f"Post-upload Content-Length mismatch for transfer_receipt.json: "
+                f"expected {len(receipt_bytes)}, target reported {post_r.content_length}."
+            )
+        if post_r.content_md5 is None:
+            raise PullTransferError(
+                "Post-upload HEAD verification failed for transfer_receipt.json: "
+                f"target omitted Content-MD5 (expected {receipt_md5})."
+            )
+        if post_r.content_md5 != receipt_md5:
+            raise PullTransferError(
+                f"Post-upload Content-MD5 mismatch for transfer_receipt.json: "
+                f"expected {receipt_md5}, target reported {post_r.content_md5}."
             )
 
     local_receipt_path: Optional[Path] = None

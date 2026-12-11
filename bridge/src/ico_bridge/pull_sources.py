@@ -12,8 +12,9 @@ import json
 import os
 import re
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Sequence, Tuple
 from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 
 from ico_bridge.errors import BridgeUsageError, PullTransferError
@@ -65,6 +66,26 @@ def reject_cli_sas_signatures(argv: Sequence[str]) -> None:
             )
 
 
+def _header_ci(headers: Mapping[str, str], name: str) -> Optional[str]:
+    target = name.lower()
+    for key, val in headers.items():
+        if key.lower() == target:
+            return val
+    return None
+
+
+@dataclass(frozen=True)
+class SourceObjectMeta:
+    """Zero-download metadata returned by a pull source for a single cloud object."""
+
+    size: int
+    content_md5: Optional[str] = None
+    etag: Optional[str] = None
+    sha256_full_object: Optional[str] = None
+    sha256_composite: Optional[str] = None
+    crc32c: Optional[str] = None
+
+
 class PullSource(Protocol):
     """Abstract read-only cloud run source (extensible for local pull and ADLS Gen2 pull)."""
 
@@ -78,6 +99,8 @@ class PullSource(Protocol):
     def secrets_to_redact(self) -> Tuple[str, ...]: ...
 
     def read_bytes(self, rel_path: str) -> bytes: ...
+
+    def stat_object(self, rel_path: str) -> SourceObjectMeta: ...
 
     def download_to_file(
         self, rel_path: str, dest_path: Path, *, expected_bytes: Optional[int] = None
@@ -196,11 +219,14 @@ class AwsS3PullSource:
     def secrets_to_redact(self) -> Tuple[str, ...]:
         return tuple(self._secrets)
 
-    def _s3_object_uri(self, rel_path: str) -> str:
+    def _s3_object_key(self, rel_path: str) -> str:
         clean_rel = rel_path.lstrip("/")
         if self._prefix:
-            return f"s3://{self._bucket}/{self._prefix}/{clean_rel}"
-        return f"s3://{self._bucket}/{clean_rel}"
+            return f"{self._prefix}/{clean_rel}"
+        return clean_rel
+
+    def _s3_object_uri(self, rel_path: str) -> str:
+        return f"s3://{self._bucket}/{self._s3_object_key(rel_path)}"
 
     def _ensure_assumed_role(self) -> Dict[str, str]:
         if self._assumed_env is not None:
@@ -261,6 +287,70 @@ class AwsS3PullSource:
             child_env["AWS_DEFAULT_REGION"] = self._region
         self._assumed_env = child_env
         return self._assumed_env
+
+    def stat_object(self, rel_path: str) -> SourceObjectMeta:
+        env = self._ensure_assumed_role()
+        key = self._s3_object_key(rel_path)
+        obj_uri = self._s3_object_uri(rel_path)
+        cmd: List[str] = [
+            "aws",
+            "s3api",
+            "head-object",
+            "--bucket",
+            self._bucket,
+            "--key",
+            key,
+            "--checksum-mode",
+            "ENABLED",
+            "--output",
+            "json",
+        ]
+        if self._region:
+            cmd.extend(["--region", self._region])
+        res = self._runtime.run_cmd(cmd, env=env, timeout=60.0)
+        if res.returncode != 0:
+            err = sanitize_text(res.stderr or res.stdout, self._secrets)
+            raise PullTransferError(
+                f"Failed to stat {obj_uri} via aws s3api head-object "
+                f"(exit {res.returncode}): {err}"
+            )
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            raise PullTransferError(
+                f"aws s3api head-object returned invalid JSON for {obj_uri}."
+            ) from exc
+        if not isinstance(data, dict) or "ContentLength" not in data:
+            raise PullTransferError(
+                f"aws s3api head-object response missing ContentLength for {obj_uri}."
+            )
+        raw_len = data["ContentLength"]
+        if not isinstance(raw_len, int) or isinstance(raw_len, bool) or raw_len < 0:
+            raise PullTransferError(
+                f"aws s3api head-object returned invalid ContentLength {raw_len!r} for {obj_uri}."
+            )
+        etag_raw = data.get("ETag")
+        etag = (
+            str(etag_raw).strip().strip('"')
+            if isinstance(etag_raw, str) and etag_raw.strip()
+            else None
+        )
+        sha_val = data.get("ChecksumSHA256")
+        checksum_type = str(data.get("ChecksumType") or "").strip().upper()
+        sha256_full: Optional[str] = None
+        sha256_comp: Optional[str] = None
+        if isinstance(sha_val, str) and sha_val.strip():
+            sv = sha_val.strip()
+            if checksum_type == "COMPOSITE" or ("-" in sv and checksum_type != "FULL_OBJECT"):
+                sha256_comp = sv
+            else:
+                sha256_full = sv
+        return SourceObjectMeta(
+            size=raw_len,
+            etag=etag,
+            sha256_full_object=sha256_full,
+            sha256_composite=sha256_comp,
+        )
 
     def download_to_file(
         self, rel_path: str, dest_path: Path, *, expected_bytes: Optional[int] = None
@@ -416,6 +506,77 @@ class GcpGcsPullSource:
         if self._prefix:
             return f"gs://{self._bucket}/{self._prefix}/{clean_rel}"
         return f"gs://{self._bucket}/{clean_rel}"
+
+    def stat_object(self, rel_path: str) -> SourceObjectMeta:
+        obj_uri = self._gs_object_uri(rel_path)
+        cmd: List[str] = [
+            "gcloud",
+            "storage",
+            "objects",
+            "describe",
+            obj_uri,
+            "--format=json",
+        ]
+        if self._impersonate_sa:
+            cmd.append(f"--impersonate-service-account={self._impersonate_sa}")
+        if self._project:
+            cmd.append(f"--project={self._project}")
+        res = self._runtime.run_cmd(cmd, timeout=60.0)
+        if res.returncode != 0:
+            err = sanitize_text(res.stderr or res.stdout, self._secrets)
+            raise PullTransferError(
+                f"Failed to stat {obj_uri} via gcloud storage objects describe "
+                f"(exit {res.returncode}): {err}"
+            )
+        try:
+            parsed = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            raise PullTransferError(
+                f"gcloud storage objects describe returned invalid JSON for {obj_uri}."
+            ) from exc
+        if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+            data = parsed[0]
+        elif isinstance(parsed, dict):
+            data = parsed
+        else:
+            raise PullTransferError(
+                f"gcloud storage objects describe returned unexpected JSON shape for {obj_uri}."
+            )
+        raw_size = data.get("size")
+        if raw_size is None or isinstance(raw_size, bool):
+            raise PullTransferError(
+                f"gcloud storage objects describe response missing size for {obj_uri}."
+            )
+        try:
+            size = int(str(raw_size).strip())
+        except ValueError as exc:
+            raise PullTransferError(
+                f"gcloud storage objects describe returned invalid size {raw_size!r} for {obj_uri}."
+            ) from exc
+        if size < 0:
+            raise PullTransferError(
+                f"gcloud storage objects describe returned negative size {size} for {obj_uri}."
+            )
+        md5_raw = data.get("md5_hash") or data.get("md5Hash")
+        content_md5 = (
+            str(md5_raw).strip() if isinstance(md5_raw, str) and md5_raw.strip() else None
+        )
+        crc_raw = data.get("crc32c_hash") or data.get("crc32cHash") or data.get("crc32c")
+        crc32c = (
+            str(crc_raw).strip() if isinstance(crc_raw, str) and crc_raw.strip() else None
+        )
+        etag_raw = data.get("etag")
+        etag = (
+            str(etag_raw).strip().strip('"')
+            if isinstance(etag_raw, str) and etag_raw.strip()
+            else None
+        )
+        return SourceObjectMeta(
+            size=size,
+            content_md5=content_md5,
+            etag=etag,
+            crc32c=crc32c,
+        )
 
     def supports_server_side_signing(self) -> Tuple[bool, Optional[str]]:
         if not self._impersonate_sa:
@@ -648,12 +809,13 @@ class AzureBlobSasPullSource:
         encoded = "/".join(quote(seg, safe="-_.~") for seg in rel_path.lstrip("/").split("/"))
         return f"{self._base_url}/{encoded}?{self._sas_query}"
 
-    def _http_get_with_retry(
+    def _http_request_with_retry(
         self,
+        method: str,
         url: str,
         *,
         extra_headers: Optional[Dict[str, str]] = None,
-    ) -> bytes:
+    ) -> Any:
         redacted = redact_url(url)
         headers: Dict[str, str] = {"x-ms-version": _AZURE_BLOB_API_VERSION}
         if extra_headers:
@@ -662,20 +824,20 @@ class AzureBlobSasPullSource:
         last_err = ""
         for attempt in range(1, _MAX_HTTP_ATTEMPTS + 1):
             try:
-                resp = self._runtime.http_request("GET", url, headers=headers, timeout=120.0)
+                resp = self._runtime.http_request(method, url, headers=headers, timeout=120.0)
             except Exception as exc:
                 last_err = sanitize_text(str(exc), self._secrets)
                 if attempt < _MAX_HTTP_ATTEMPTS:
                     runtime_sleep(self._runtime, float(2 ** (attempt - 1)))
                     continue
                 raise PullTransferError(
-                    f"HTTPS request failed for {redacted}: {last_err}"
+                    f"HTTPS {method} request failed for {redacted}: {last_err}"
                 ) from exc
 
             status = int(getattr(resp, "status", 0))
             body = getattr(resp, "body", b"") or b""
             if 200 <= status < 300:
-                return bytes(body)
+                return resp
 
             snippet = sanitize_text(
                 body[:512].decode("utf-8", errors="replace"),
@@ -685,9 +847,47 @@ class AzureBlobSasPullSource:
             if status in _RETRYABLE_HTTP_STATUSES and attempt < _MAX_HTTP_ATTEMPTS:
                 runtime_sleep(self._runtime, float(2 ** (attempt - 1)))
                 continue
-            raise PullTransferError(f"Azure Blob download failed: {last_err}")
+            raise PullTransferError(f"Azure Blob {method} failed: {last_err}")
 
-        raise PullTransferError(f"Azure Blob download failed after retries: {last_err}")
+        raise PullTransferError(f"Azure Blob {method} failed after retries: {last_err}")
+
+    def _http_get_with_retry(
+        self,
+        url: str,
+        *,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> bytes:
+        resp = self._http_request_with_retry("GET", url, extra_headers=extra_headers)
+        body = getattr(resp, "body", b"") or b""
+        return bytes(body)
+
+    def stat_object(self, rel_path: str) -> SourceObjectMeta:
+        url = self._object_url(rel_path)
+        redacted = redact_url(url)
+        resp = self._http_request_with_retry("HEAD", url)
+        headers = getattr(resp, "headers", None) or {}
+        cl_raw = _header_ci(headers, "content-length")
+        if cl_raw is None:
+            raise PullTransferError(
+                f"Source Azure Blob HEAD response missing Content-Length for {redacted}."
+            )
+        try:
+            size = int(cl_raw.strip())
+        except ValueError as exc:
+            raise PullTransferError(
+                f"Source Azure Blob HEAD response invalid Content-Length {cl_raw!r} for {redacted}."
+            ) from exc
+        if size < 0:
+            raise PullTransferError(
+                f"Source Azure Blob HEAD response negative Content-Length {size} for {redacted}."
+            )
+        md5_val = _header_ci(headers, "content-md5")
+        etag_val = _header_ci(headers, "etag")
+        return SourceObjectMeta(
+            size=size,
+            content_md5=(md5_val.strip() if md5_val and md5_val.strip() else None),
+            etag=(etag_val.strip().strip('"') if etag_val and etag_val.strip() else None),
+        )
 
     def read_bytes(self, rel_path: str) -> bytes:
         return self._http_get_with_retry(self._object_url(rel_path))

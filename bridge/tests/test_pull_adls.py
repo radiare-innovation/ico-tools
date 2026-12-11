@@ -244,6 +244,35 @@ def _crc32c_b64(data: bytes) -> str:
     return base64.b64encode(struct.pack(">I", crc)).decode("ascii")
 
 
+def _azure_source_response(
+    call: FakeHttpCall,
+    objects: Mapping[str, bytes],
+    src_base: str,
+    *,
+    header_overrides: Optional[Mapping[str, Mapping[str, Optional[str]]]] = None,
+) -> FakeHttpResponse:
+    base = call.url.split("?", 1)[0]
+    assert base.startswith(src_base + "/"), f"Unexpected source URL: {call.method} {base}"
+    rel = base[len(src_base) + 1 :]
+    if rel not in objects:
+        return FakeHttpResponse(status=404, body=b"<Error><Code>BlobNotFound</Code></Error>")
+    data = objects[rel]
+    headers: Dict[str, str] = {
+        "Content-Length": str(len(data)),
+        "Content-MD5": _md5_b64(data),
+        "ETag": f'"{hashlib.md5(data).hexdigest()}"',
+    }
+    if header_overrides and rel in header_overrides:
+        for k, v in header_overrides[rel].items():
+            if v is None:
+                headers.pop(k, None)
+            else:
+                headers[k] = v
+    if call.method == "HEAD":
+        return FakeHttpResponse(status=200, body=b"", headers=headers)
+    return FakeHttpResponse(status=200, body=data, headers=headers)
+
+
 def _make_azure_source_run(tmp_path: Path) -> Dict[str, bytes]:
     staging = tmp_path / "az_src_run"
     rel_az = "datasets/usage_actual/2025-03/part-000.parquet"
@@ -421,8 +450,7 @@ def test_pull_adls_dry_run_accepts_all_safe_target_sas_channels_with_zero_puts(
     def handle_http(call: FakeHttpCall) -> FakeHttpResponse:
         base = call.url.split("?", 1)[0]
         if base.startswith(src_base + "/"):
-            rel = base[len(src_base) + 1 :]
-            return FakeHttpResponse(status=200, body=objects[rel])
+            return _azure_source_response(call, objects, src_base)
         if base.startswith(TARGET_BASE_URL + "/"):
             assert call.method == "HEAD", f"--dry-run must never issue {call.method}"
             assert f"sig={TARGET_SECRET_SIG}" in call.url
@@ -594,6 +622,13 @@ class FakeAdlsTargetServer:
                         chunk = src_data[int(s_str) : int(e_str) + 1]
                     else:
                         chunk = src_data
+                    src_md5 = self._header(call.headers, "x-ms-source-content-md5")
+                    if src_md5 is not None and src_md5 != _md5_b64(chunk):
+                        return FakeHttpResponse(
+                            status=400,
+                            headers={"x-ms-error-code": "Md5Mismatch"},
+                            body=b"<Error><Code>Md5Mismatch</Code></Error>",
+                        )
                     self.staged_blocks.setdefault(rel_full, {})[block_id] = chunk
                     return FakeHttpResponse(status=201)
 
@@ -723,8 +758,9 @@ def test_pull_adls_azure_server_side_put_block_from_url_4_phase_order_and_redact
         base = call.url.split("?", 1)[0]
         if base.startswith(src_base + "/"):
             rel = base[len(src_base) + 1 :]
-            source_get_paths.append(rel)
-            return FakeHttpResponse(status=200, body=objects[rel])
+            if call.method == "GET":
+                source_get_paths.append(rel)
+            return _azure_source_response(call, objects, src_base)
         if base.startswith(TARGET_BASE_URL + "/"):
             return server.handle(call)
         raise AssertionError(f"Unexpected HTTP call: {call.method} {call.url}")
@@ -805,7 +841,7 @@ def test_pull_adls_azure_server_side_put_block_from_url_4_phase_order_and_redact
         ["pull", "--max-retries", "0", "--receipt-out", str(receipt_fail)],
         runtime=FakeAdlsPullRuntime(
             http_handler=lambda c: (
-                FakeHttpResponse(status=200, body=objects[c.url.split("?", 1)[0][len(src_base) + 1 :]])
+                _azure_source_response(c, objects, src_base)
                 if c.url.startswith(src_base + "/")
                 else server_fail.handle(c)
             ),
@@ -913,6 +949,29 @@ def test_pull_adls_aws_s3_presign_server_side_firewall_fallback_and_require_serv
                                 "SecretAccessKey": synth_secret_key,
                                 "SessionToken": synth_session_token,
                             }
+                        }
+                    ),
+                )
+            if cmd[:3] == ["aws", "s3api", "head-object"]:
+                assert call.env is not None
+                assert call.env["AWS_ACCESS_KEY_ID"] == synth_access_key
+                assert call.env["AWS_SECRET_ACCESS_KEY"] == synth_secret_key
+                assert call.env["AWS_SESSION_TOKEN"] == synth_session_token
+                assert "--checksum-mode" in cmd and cmd[cmd.index("--checksum-mode") + 1] == "ENABLED"
+                assert "--output" in cmd and cmd[cmd.index("--output") + 1] == "json"
+                key = cmd[cmd.index("--key") + 1]
+                key_prefix = "staging/run-synthetic-001/"
+                assert key.startswith(key_prefix)
+                rel = key[len(key_prefix) :]
+                data = objects[rel]
+                return FakeCmdResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "ContentLength": len(data),
+                            "ETag": f'"{hashlib.md5(data).hexdigest()}-1"',
+                            "ChecksumSHA256": _sha256_b64(data),
+                            "ChecksumType": "FULL_OBJECT",
                         }
                     ),
                 )
@@ -1153,6 +1212,8 @@ def test_pull_adls_gcp_keyless_sign_url_adc_streaming_crc32c_and_require_server_
         *,
         fail_sign_url: bool = False,
         objs: Optional[Dict[str, bytes]] = None,
+        corrupt_stream_rel: Optional[str] = None,
+        expect_impersonate: bool = True,
     ) -> tuple[
         Callable[[FakeCmdCall], FakeCmdResult],
         Callable[[FakeCmdCall, int], FakeStreamResult],
@@ -1162,6 +1223,25 @@ def test_pull_adls_gcp_keyless_sign_url_adc_streaming_crc32c_and_require_server_
 
         def handle_cmd(call: FakeCmdCall) -> FakeCmdResult:
             cmd = call.cmd
+            if cmd[:4] == ["gcloud", "storage", "objects", "describe"]:
+                assert "--format=json" in cmd
+                if expect_impersonate:
+                    assert f"--impersonate-service-account={SYNTH_GCP_SA}" in cmd
+                else:
+                    assert not any(a.startswith("--impersonate-service-account") for a in cmd)
+                gs_uri = next(arg for arg in cmd if arg.startswith("gs://"))
+                rel = gs_uri[len(prefix) :]
+                data = store[rel]
+                return FakeCmdResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "size": str(len(data)),
+                            "md5_hash": _md5_b64(data),
+                            "crc32c_hash": _crc32c_b64(data),
+                        }
+                    ),
+                )
             assert cmd[:3] == ["gcloud", "storage", "sign-url"]
             assert f"--impersonate-service-account={SYNTH_GCP_SA}" in cmd
             assert not any("private-key" in arg for arg in cmd)
@@ -1181,6 +1261,8 @@ def test_pull_adls_gcp_keyless_sign_url_adc_streaming_crc32c_and_require_server_
             gs_uri = next(arg for arg in cmd if arg.startswith("gs://"))
             rel = gs_uri[len(prefix) :]
             data = store[rel]
+            if corrupt_stream_rel == rel:
+                data = b"C" * len(data)
             return FakeStreamResult([data], returncode=0)
 
         def resolve_signed(signed_url: str) -> Optional[bytes]:
@@ -1224,9 +1306,11 @@ def test_pull_adls_gcp_keyless_sign_url_adc_streaming_crc32c_and_require_server_
     assert receipt_ss["run"]["hyperscaler"] == "gcp"
 
     # 2. ADC mode (no --gcp-impersonate-service-account) -> automatic gcloud storage cat streaming + CRC32C!
+    cmd_adc, stream_adc, _ = make_gcp_handlers(expect_impersonate=False)
     server_adc = FakeAdlsTargetServer()
     rt_adc = FakeAdlsPullRuntime(
-        stream_handler=stream_h,
+        cmd_handler=cmd_adc,
+        stream_handler=stream_adc,
         http_handler=server_adc.handle,
         env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
     )
@@ -1289,10 +1373,13 @@ def test_pull_adls_gcp_keyless_sign_url_adc_streaming_crc32c_and_require_server_
     assert server_fb.blobs[f"{run_prefix}/{rel_gcp}"].data == objects[rel_gcp]
 
     # 5. CRC32C mismatch on GCP streaming -> fails exit 1 without committing Put Block List or receipt!
-    bad_objects = _make_gcp_source_run(tmp_path, bad_crc=True)
-    _, stream_bad_crc, _ = make_gcp_handlers(objs=bad_objects)
+    cmd_stream_bad, stream_bad_crc, _ = make_gcp_handlers(
+        corrupt_stream_rel=rel_gcp,
+        expect_impersonate=False,
+    )
     server_bad = FakeAdlsTargetServer()
     rt_bad = FakeAdlsPullRuntime(
+        cmd_handler=cmd_stream_bad,
         stream_handler=stream_bad_crc,
         http_handler=server_bad.handle,
         env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
@@ -1416,7 +1503,7 @@ def test_pull_adls_rcw_skip_verified_resume_never_skips_on_size_alone_and_handle
 
     rt = FakeAdlsPullRuntime(
         http_handler=lambda c: (
-            FakeHttpResponse(status=200, body=objects[c.url.split("?", 1)[0][len(src_base) + 1 :]])
+            _azure_source_response(c, objects, src_base)
             if c.url.startswith(src_base + "/")
             else server.handle(c)
         ),
@@ -1473,7 +1560,7 @@ def test_pull_adls_cw_403_graceful_fallback_vs_authentication_failed_and_retries
     )
     rt_cw = FakeAdlsPullRuntime(
         http_handler=lambda c: (
-            FakeHttpResponse(status=200, body=objects[c.url.split("?", 1)[0][len(src_base) + 1 :]])
+            _azure_source_response(c, objects, src_base)
             if c.url.startswith(src_base + "/")
             else server_cw.handle(c)
         ),
@@ -1493,7 +1580,7 @@ def test_pull_adls_cw_403_graceful_fallback_vs_authentication_failed_and_retries
     server_auth = FakeAdlsTargetServer(head_mode="auth_fail")
     rt_auth = FakeAdlsPullRuntime(
         http_handler=lambda c: (
-            FakeHttpResponse(status=200, body=objects[c.url.split("?", 1)[0][len(src_base) + 1 :]])
+            _azure_source_response(c, objects, src_base)
             if c.url.startswith(src_base + "/")
             else server_auth.handle(c)
         ),
@@ -1537,7 +1624,7 @@ def test_pull_adls_enforces_manifest_gates_before_any_target_calls(
     server = FakeAdlsTargetServer()
     rt = FakeAdlsPullRuntime(
         http_handler=lambda c: (
-            FakeHttpResponse(status=200, body=objects[c.url.split("?", 1)[0][len(src_base) + 1 :]])
+            _azure_source_response(c, objects, src_base)
             if c.url.startswith(src_base + "/")
             else server.handle(c)
         ),
@@ -1603,7 +1690,7 @@ def test_pull_adls_post_copy_head_missing_content_md5_fails_exit_1_without_recei
 
     def handle_http(call: FakeHttpCall) -> FakeHttpResponse:
         if call.url.startswith(src_base + "/"):
-            return FakeHttpResponse(status=200, body=objects[call.url.split("?", 1)[0][len(src_base) + 1 :]])
+            return _azure_source_response(call, objects, src_base)
         resp = server.handle(call)
         # Strip Content-MD5 from post-copy HEAD responses to simulate missing target MD5.
         if call.method == "HEAD" and resp.status == 200:
@@ -1619,3 +1706,813 @@ def test_pull_adls_post_copy_head_missing_content_md5_fails_exit_1_without_recei
     assert rc == 1
     assert "content-md5" in io.err.lower()
     assert f"{run_prefix}/transfer_receipt.json" not in server.blobs
+
+
+def test_pull_adls_pre_copy_source_metadata_verification_across_azure_aws_and_gcp(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # --- 1. Azure source metadata verification (valid single-block + mismatches + Md5Mismatch) ---
+    az_objects = _make_azure_source_run(tmp_path)
+    rel_az = "datasets/usage_actual/2025-03/part-000.parquet"
+    az_base = "https://customersrc.blob.core.windows.net/billing/run-synthetic-001"
+    az_sas = f"{az_base}?sv=2022-11-02&sp=rl&sig=AzMetaVerifySig001"
+    az_prefix = "azure/run-synthetic-001"
+
+    # 1a. Valid single-block Azure copy passes x-ms-source-content-md5 and truthful rcw method.
+    srv_az_ok = FakeAdlsTargetServer(
+        source_url_resolver=lambda u: az_objects.get(u.split("?", 1)[0][len(az_base) + 1 :])
+    )
+    rc_az_ok = cli_main(
+        ["pull"],
+        runtime=FakeAdlsPullRuntime(
+            http_handler=lambda c: (
+                _azure_source_response(c, az_objects, az_base)
+                if c.url.startswith(az_base + "/")
+                else srv_az_ok.handle(c)
+            ),
+            env={"ICO_SOURCE_SAS_URL": az_sas, "ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io_az_ok = capsys.readouterr()
+    assert rc_az_ok == 0, io_az_ok.err
+    copy_ops = [op for op in srv_az_ok.operations if op[0] == "PUT_BLOCK_FROM_URL"]
+    assert len(copy_ops) == 1
+    assert copy_ops[0][2].get("x-ms-source-content-md5") == _md5_b64(az_objects[rel_az])
+    # Azure content_md5 blob does not carry unverified ico_sha256/ico_crc32c tags.
+    assert srv_az_ok.blobs[f"{az_prefix}/{rel_az}"].metadata == {}
+    rec_az_ok = json.loads(srv_az_ok.blobs[f"{az_prefix}/transfer_receipt.json"].data.decode("utf-8"))
+    ds_az_ok = next(f for f in rec_az_ok["files"] if f["path"] == rel_az)
+    assert ds_az_ok["verification_method"] == "source_content_md5_and_head_bytes_and_content_md5"
+
+    # 1b. Azure HEAD Content-Length mismatch, Content-MD5 mismatch, and missing Content-MD5 -> exit 1, zero PUTs.
+    for overrides, expected_err in (
+        ({rel_az: {"Content-Length": "999999"}}, "byte count mismatch"),
+        ({rel_az: {"Content-MD5": _md5_b64(b"tampered")}}, "content_md5"),
+        ({rel_az: {"Content-MD5": None}}, "missing content-md5"),
+    ):
+        srv_az_bad = FakeAdlsTargetServer(
+            source_url_resolver=lambda u: az_objects.get(u.split("?", 1)[0][len(az_base) + 1 :])
+        )
+        rc_bad = cli_main(
+            ["pull"],
+            runtime=FakeAdlsPullRuntime(
+                http_handler=lambda c, ov=overrides, s=srv_az_bad: (
+                    _azure_source_response(c, az_objects, az_base, header_overrides=ov)
+                    if c.url.startswith(az_base + "/")
+                    else s.handle(c)
+                ),
+                env={"ICO_SOURCE_SAS_URL": az_sas, "ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+            ),
+        )
+        io_bad = capsys.readouterr()
+        assert rc_bad == 1
+        assert expected_err in io_bad.err.lower()
+        assert [op for op in srv_az_bad.operations if op[0].startswith("PUT")] == []
+        assert f"{az_prefix}/transfer_receipt.json" not in srv_az_bad.blobs
+
+    # 1c. Target detects Md5Mismatch on x-ms-source-content-md5 (source bytes mutated after HEAD) -> hard-fail exit 1 (NO streaming fallback!).
+    srv_az_md5_mismatch = FakeAdlsTargetServer(
+        source_url_resolver=lambda _u: b"M" * len(az_objects[rel_az])
+    )
+    rc_md5_mm = cli_main(
+        ["pull"],
+        runtime=FakeAdlsPullRuntime(
+            http_handler=lambda c: (
+                _azure_source_response(c, az_objects, az_base)
+                if c.url.startswith(az_base + "/")
+                else srv_az_md5_mismatch.handle(c)
+            ),
+            env={"ICO_SOURCE_SAS_URL": az_sas, "ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io_md5_mm = capsys.readouterr()
+    assert rc_md5_mm == 1
+    assert "md5mismatch" in io_md5_mm.err.lower() or "md5 mismatch" in io_md5_mm.err.lower()
+    assert not any(op[0] == "PUT_BLOCK" for op in srv_az_md5_mismatch.operations)
+    assert f"{az_prefix}/transfer_receipt.json" not in srv_az_md5_mismatch.blobs
+
+    # --- 2. AWS S3 source metadata verification (sha256_full_object, sha256_composite, etag, size) ---
+    aws_objects = _make_aws_source_run(tmp_path)
+    rel_cur = "datasets/cur2/2025-03/part-000.parquet"
+    cur_bytes = aws_objects[rel_cur]
+    aws_prefix = "aws/run-synthetic-001"
+    s3_key_prefix = "staging/run-synthetic-001/"
+
+    def run_aws_case(
+        manifest_checksum: Optional[Dict[str, Any]],
+        head_payload: Dict[str, Any],
+    ) -> tuple[int, str, FakeAdlsTargetServer]:
+        m = json.loads(aws_objects["manifest.json"].decode("utf-8"))
+        m["datasets"][0]["files"][0]["checksum"] = manifest_checksum
+        case_objs = dict(aws_objects)
+        case_objs["manifest.json"] = (json.dumps(m, indent=2) + "\n").encode("utf-8")
+
+        def handle_cmd(call: FakeCmdCall) -> FakeCmdResult:
+            if call.cmd[:3] == ["aws", "sts", "assume-role"]:
+                return FakeCmdResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "Credentials": {
+                                "AccessKeyId": "SYNTH" + "AKMETA001",
+                                "SecretAccessKey": "synth-secret-meta-001",
+                                "SessionToken": "synth-token-meta-001",
+                            }
+                        }
+                    ),
+                )
+            if call.cmd[:3] == ["aws", "s3api", "head-object"]:
+                return FakeCmdResult(returncode=0, stdout=json.dumps(head_payload))
+            if call.cmd[:3] == ["aws", "s3", "presign"]:
+                rel = call.cmd[3].split(s3_key_prefix, 1)[1]
+                return FakeCmdResult(
+                    returncode=0,
+                    stdout=f"https://example-byo-bucket.s3.amazonaws.com/{s3_key_prefix}{rel}?X-Amz-Signature=SynthSigMeta1\n",
+                )
+            raise AssertionError(f"Unexpected AWS cmd: {call.cmd}")
+
+        def handle_stream(call: FakeCmdCall, _cs: int) -> FakeStreamResult:
+            rel = call.cmd[3].split(s3_key_prefix, 1)[1]
+            return FakeStreamResult([case_objs[rel]], returncode=0)
+
+        srv = FakeAdlsTargetServer(
+            source_url_resolver=lambda u: case_objs.get(u.split("?", 1)[0].split(f"/{s3_key_prefix}", 1)[1])
+        )
+        rc_case = cli_main(
+            [
+                "pull",
+                "--source",
+                "s3://example-byo-bucket/staging/run-synthetic-001",
+                "--aws-role-arn",
+                SYNTH_AWS_ROLE_ARN,
+                "--aws-external-id",
+                SYNTH_EXTERNAL_ID,
+            ],
+            runtime=FakeAdlsPullRuntime(
+                cmd_handler=handle_cmd,
+                stream_handler=handle_stream,
+                http_handler=srv.handle,
+                env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+            ),
+        )
+        return rc_case, capsys.readouterr().err, srv
+
+    # 2a. S3 sha256_full_object mismatch -> exit 1, zero PUTs, no receipt.
+    rc_s3_mm, err_s3_mm, srv_s3_mm = run_aws_case(
+        {"algorithm": "sha256_full_object", "value": _sha256_b64(cur_bytes)},
+        {
+            "ContentLength": len(cur_bytes),
+            "ETag": '"deadbeef-1"',
+            "ChecksumSHA256": _sha256_b64(b"other-bytes"),
+            "ChecksumType": "FULL_OBJECT",
+        },
+    )
+    assert rc_s3_mm == 1
+    assert "sha256_full_object" in err_s3_mm.lower()
+    assert [op for op in srv_s3_mm.operations if op[0].startswith("PUT")] == []
+
+    # 2b. S3 ContentLength mismatch -> exit 1, zero PUTs.
+    rc_s3_sz, err_s3_sz, srv_s3_sz = run_aws_case(
+        {"algorithm": "sha256_full_object", "value": _sha256_b64(cur_bytes)},
+        {
+            "ContentLength": len(cur_bytes) + 7,
+            "ChecksumSHA256": _sha256_b64(cur_bytes),
+            "ChecksumType": "FULL_OBJECT",
+        },
+    )
+    assert rc_s3_sz == 1
+    assert "byte count mismatch" in err_s3_sz.lower()
+    assert [op for op in srv_s3_sz.operations if op[0].startswith("PUT")] == []
+
+    # 2c. S3 sha256_composite valid and mismatch.
+    comp_val = f"{_sha256_b64(cur_bytes)}-2"
+    rc_comp_ok, err_comp_ok, srv_comp_ok = run_aws_case(
+        {"algorithm": "sha256_composite", "value": comp_val},
+        {
+            "ContentLength": len(cur_bytes),
+            "ETag": '"deadbeef-2"',
+            "ChecksumSHA256": comp_val,
+            "ChecksumType": "COMPOSITE",
+        },
+    )
+    assert rc_comp_ok == 0, err_comp_ok
+    assert srv_comp_ok.blobs[f"{aws_prefix}/{rel_cur}"].content_md5 is None
+    assert srv_comp_ok.blobs[f"{aws_prefix}/{rel_cur}"].metadata == {
+        "ico_sha256_composite": comp_val,
+        "ico_checksum_verified": "true",
+    }
+
+    rc_comp_bad, err_comp_bad, srv_comp_bad = run_aws_case(
+        {"algorithm": "sha256_composite", "value": comp_val},
+        {
+            "ContentLength": len(cur_bytes),
+            "ChecksumSHA256": f"{_sha256_b64(b'wrong')}-2",
+            "ChecksumType": "COMPOSITE",
+        },
+    )
+    assert rc_comp_bad == 1
+    assert "sha256_composite" in err_comp_bad.lower()
+    assert [op for op in srv_comp_bad.operations if op[0].startswith("PUT")] == []
+
+    # 2d. S3 single-part hex ETag valid (populates verified MD5 & x-ms-source-content-md5) + mismatch.
+    single_etag_hex = hashlib.md5(cur_bytes).hexdigest()
+    rc_etag_ok, err_etag_ok, srv_etag_ok = run_aws_case(
+        {"algorithm": "etag", "value": single_etag_hex},
+        {"ContentLength": len(cur_bytes), "ETag": f'"{single_etag_hex}"'},
+    )
+    assert rc_etag_ok == 0, err_etag_ok
+    etag_copy_ops = [op for op in srv_etag_ok.operations if op[0] == "PUT_BLOCK_FROM_URL"]
+    assert len(etag_copy_ops) == 1
+    assert etag_copy_ops[0][2].get("x-ms-source-content-md5") == _md5_b64(cur_bytes)
+    assert srv_etag_ok.blobs[f"{aws_prefix}/{rel_cur}"].content_md5 == _md5_b64(cur_bytes)
+
+    rc_etag_bad, err_etag_bad, srv_etag_bad = run_aws_case(
+        {"algorithm": "etag", "value": single_etag_hex},
+        {"ContentLength": len(cur_bytes), "ETag": f'"{hashlib.md5(b"diff").hexdigest()}"'},
+    )
+    assert rc_etag_bad == 1
+    assert "etag" in err_etag_bad.lower()
+    assert [op for op in srv_etag_bad.operations if op[0].startswith("PUT")] == []
+
+    # 2e. Non-comparable sentinel ("unavailable") stamps ZERO ico_* tags and ZERO blob MD5.
+    rc_sent, err_sent, srv_sent = run_aws_case(
+        {"algorithm": "etag", "value": "unavailable"},
+        {"ContentLength": len(cur_bytes), "ETag": '"multipart-etag-3"'},
+    )
+    assert rc_sent == 0, err_sent
+    assert srv_sent.blobs[f"{aws_prefix}/{rel_cur}"].metadata == {}
+    assert srv_sent.blobs[f"{aws_prefix}/{rel_cur}"].content_md5 is None
+
+    # --- 3. GCP GCS source metadata verification (crc32c mismatch, size mismatch, composite without md5_hash) ---
+    gcp_objects = _make_gcp_source_run(tmp_path)
+    rel_gcp = "datasets/billing_detailed/2025-03/part-000.parquet"
+    gcp_bytes = gcp_objects[rel_gcp]
+    gcp_prefix = "gcp/run-synthetic-001"
+    gs_prefix = "gs://example-gcp-bucket/ico-runs/run-synthetic-001/"
+
+    def run_gcp_meta_case(describe_payload: Dict[str, Any]) -> tuple[int, str, FakeAdlsTargetServer]:
+        def handle_cmd(call: FakeCmdCall) -> FakeCmdResult:
+            if call.cmd[:4] == ["gcloud", "storage", "objects", "describe"]:
+                return FakeCmdResult(returncode=0, stdout=json.dumps(describe_payload))
+            if call.cmd[:3] == ["gcloud", "storage", "sign-url"]:
+                gs_uri = next(a for a in call.cmd if a.startswith("gs://"))
+                rel = gs_uri[len(gs_prefix) :]
+                return FakeCmdResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "signed_url": f"https://storage.googleapis.com/example-gcp-bucket/ico-runs/run-synthetic-001/{rel}?X-Goog-Signature=GcpMetaSig1"
+                            }
+                        ]
+                    ),
+                )
+            raise AssertionError(f"Unexpected GCP cmd: {call.cmd}")
+
+        def handle_stream(call: FakeCmdCall, _cs: int) -> FakeStreamResult:
+            gs_uri = next(a for a in call.cmd if a.startswith("gs://"))
+            rel = gs_uri[len(gs_prefix) :]
+            return FakeStreamResult([gcp_objects[rel]], returncode=0)
+
+        srv = FakeAdlsTargetServer(
+            source_url_resolver=lambda u: gcp_objects.get(
+                u.split("?", 1)[0].split("/ico-runs/run-synthetic-001/", 1)[1]
+            )
+        )
+        rc_case = cli_main(
+            [
+                "pull",
+                "--source",
+                "gs://example-gcp-bucket/ico-runs/run-synthetic-001",
+                "--gcp-impersonate-service-account",
+                SYNTH_GCP_SA,
+            ],
+            runtime=FakeAdlsPullRuntime(
+                cmd_handler=handle_cmd,
+                stream_handler=handle_stream,
+                http_handler=srv.handle,
+                env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+            ),
+        )
+        return rc_case, capsys.readouterr().err, srv
+
+    rc_gcp_crc, err_gcp_crc, srv_gcp_crc = run_gcp_meta_case(
+        {"size": str(len(gcp_bytes)), "crc32c_hash": "AAAAAA=="}
+    )
+    assert rc_gcp_crc == 1
+    assert "crc32c" in err_gcp_crc.lower()
+    assert [op for op in srv_gcp_crc.operations if op[0].startswith("PUT")] == []
+
+    rc_gcp_sz, err_gcp_sz, srv_gcp_sz = run_gcp_meta_case(
+        {"size": str(len(gcp_bytes) + 1), "crc32c_hash": _crc32c_b64(gcp_bytes)}
+    )
+    assert rc_gcp_sz == 1
+    assert "byte count mismatch" in err_gcp_sz.lower()
+    assert [op for op in srv_gcp_sz.operations if op[0].startswith("PUT")] == []
+
+    # Composite GCS object (no md5_hash, valid crc32c_hash) -> no fabricated Content-MD5, verified ico_crc32c stamped.
+    rc_gcp_comp, err_gcp_comp, srv_gcp_comp = run_gcp_meta_case(
+        {"size": len(gcp_bytes), "crc32c_hash": _crc32c_b64(gcp_bytes)}
+    )
+    assert rc_gcp_comp == 0, err_gcp_comp
+    assert srv_gcp_comp.blobs[f"{gcp_prefix}/{rel_gcp}"].content_md5 is None
+    assert srv_gcp_comp.blobs[f"{gcp_prefix}/{rel_gcp}"].metadata == {
+        "ico_crc32c": _crc32c_b64(gcp_bytes),
+        "ico_checksum_verified": "true",
+    }
+    rec_gcp_comp = json.loads(
+        srv_gcp_comp.blobs[f"{gcp_prefix}/transfer_receipt.json"].data.decode("utf-8")
+    )
+    ds_gcp_comp = next(f for f in rec_gcp_comp["files"] if f["path"] == rel_gcp)
+    assert ds_gcp_comp["target_content_md5"] is None
+    assert ds_gcp_comp["verification_method"] == "source_crc32c_and_head_bytes"
+
+
+def test_pull_adls_manifest_sha256_without_source_sha256_full_object_streams_or_fails_require_server_side(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    aws_objects = _make_aws_source_run(tmp_path)
+    rel_cur = "datasets/cur2/2025-03/part-000.parquet"
+    cur_bytes = aws_objects[rel_cur]
+    run_prefix = "aws/run-synthetic-001"
+    s3_key_prefix = "staging/run-synthetic-001/"
+
+    manifest = json.loads(aws_objects["manifest.json"].decode("utf-8"))
+    manifest["datasets"][0]["files"][0]["checksum"] = {
+        "algorithm": "sha256",
+        "value": _sha256_hex(cur_bytes),
+    }
+    sha_objects = dict(aws_objects)
+    sha_objects["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+
+    def make_s3_handlers(
+        *,
+        include_full_sha256: bool = False,
+        full_sha256_override: Optional[str] = None,
+        corrupt_stream: bool = False,
+    ) -> tuple[
+        Callable[[FakeCmdCall], FakeCmdResult],
+        Callable[[FakeCmdCall, int], FakeStreamResult],
+        Callable[[str], Optional[bytes]],
+    ]:
+        def handle_cmd(call: FakeCmdCall) -> FakeCmdResult:
+            if call.cmd[:3] == ["aws", "sts", "assume-role"]:
+                return FakeCmdResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "Credentials": {
+                                "AccessKeyId": "SYNTH" + "AKSHA2561",
+                                "SecretAccessKey": "synth-secret-sha256-1",
+                                "SessionToken": "synth-token-sha256-1",
+                            }
+                        }
+                    ),
+                )
+            if call.cmd[:3] == ["aws", "s3api", "head-object"]:
+                payload: Dict[str, Any] = {
+                    "ContentLength": len(cur_bytes),
+                    "ETag": '"multipart-etag-2"',
+                }
+                if include_full_sha256:
+                    payload["ChecksumSHA256"] = full_sha256_override or _sha256_b64(cur_bytes)
+                    payload["ChecksumType"] = "FULL_OBJECT"
+                return FakeCmdResult(returncode=0, stdout=json.dumps(payload))
+            if call.cmd[:3] == ["aws", "s3", "presign"]:
+                rel = call.cmd[3].split(s3_key_prefix, 1)[1]
+                return FakeCmdResult(
+                    returncode=0,
+                    stdout=f"https://example-byo-bucket.s3.amazonaws.com/{s3_key_prefix}{rel}?X-Amz-Signature=SynthShaSig1\n",
+                )
+            raise AssertionError(f"Unexpected AWS cmd: {call.cmd}")
+
+        def handle_stream(call: FakeCmdCall, _cs: int) -> FakeStreamResult:
+            rel = call.cmd[3].split(s3_key_prefix, 1)[1]
+            data = sha_objects[rel]
+            if corrupt_stream and rel == rel_cur:
+                data = b"Z" * len(data)
+            return FakeStreamResult([data], returncode=0)
+
+        def resolve_signed(signed_url: str) -> Optional[bytes]:
+            rel = signed_url.split("?", 1)[0].split(f"/{s3_key_prefix}", 1)[1]
+            return sha_objects.get(rel)
+
+        return handle_cmd, handle_stream, resolve_signed
+
+    base_argv = [
+        "pull",
+        "--source",
+        "s3://example-byo-bucket/staging/run-synthetic-001",
+        "--aws-role-arn",
+        SYNTH_AWS_ROLE_ARN,
+        "--aws-external-id",
+        SYNTH_EXTERNAL_ID,
+    ]
+
+    # 1. Manifest sha256 WITHOUT source sha256_full_object -> routes to streaming Put Block & verifies SHA-256!
+    cmd_no_sha, stream_ok, resolve_ok = make_s3_handlers(include_full_sha256=False)
+    srv_stream = FakeAdlsTargetServer(source_url_resolver=resolve_ok)
+    rc_stream = cli_main(
+        base_argv,
+        runtime=FakeAdlsPullRuntime(
+            cmd_handler=cmd_no_sha,
+            stream_handler=stream_ok,
+            http_handler=srv_stream.handle,
+            env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io_stream = capsys.readouterr()
+    assert rc_stream == 0, io_stream.err
+    assert not any(op[0] == "PUT_BLOCK_FROM_URL" for op in srv_stream.operations)
+    assert any(op[0] == "PUT_BLOCK" and op[1] == f"{run_prefix}/{rel_cur}" for op in srv_stream.operations)
+    assert srv_stream.blobs[f"{run_prefix}/{rel_cur}"].metadata == {
+        "ico_sha256": _sha256_hex(cur_bytes),
+        "ico_checksum_verified": "true",
+    }
+    rec_stream = json.loads(
+        srv_stream.blobs[f"{run_prefix}/transfer_receipt.json"].data.decode("utf-8")
+    )
+    assert rec_stream["transport"] == "stream_put_block"
+    ds_stream = next(f for f in rec_stream["files"] if f["path"] == rel_cur)
+    assert ds_stream["computed_sha256"] == _sha256_hex(cur_bytes)
+    assert ds_stream["verification_method"] == "bytes+sha256+head_verified"
+
+    # 2. Manifest sha256 WITHOUT source sha256_full_object + corrupted stream -> exit 1, no blob commit/receipt!
+    cmd_no_sha2, stream_corrupt, resolve_ok2 = make_s3_handlers(
+        include_full_sha256=False, corrupt_stream=True
+    )
+    srv_bad = FakeAdlsTargetServer(source_url_resolver=resolve_ok2)
+    rc_bad = cli_main(
+        base_argv,
+        runtime=FakeAdlsPullRuntime(
+            cmd_handler=cmd_no_sha2,
+            stream_handler=stream_corrupt,
+            http_handler=srv_bad.handle,
+            env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io_bad = capsys.readouterr()
+    assert rc_bad == 1
+    assert "sha-256" in io_bad.err.lower() or "sha256" in io_bad.err.lower()
+    assert f"{run_prefix}/{rel_cur}" not in srv_bad.blobs
+    assert f"{run_prefix}/transfer_receipt.json" not in srv_bad.blobs
+
+    # 3. Manifest sha256 WITHOUT source sha256_full_object + --require-server-side -> exit 2, zero PUTs!
+    srv_req = FakeAdlsTargetServer(source_url_resolver=resolve_ok)
+    rc_req = cli_main(
+        [*base_argv, "--require-server-side"],
+        runtime=FakeAdlsPullRuntime(
+            cmd_handler=cmd_no_sha,
+            stream_handler=stream_ok,
+            http_handler=srv_req.handle,
+            env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io_req = capsys.readouterr()
+    assert rc_req == 2
+    assert "require-server-side" in io_req.err.lower()
+    assert [op for op in srv_req.operations if op[0].startswith("PUT")] == []
+
+    # 4. Manifest sha256 WITH matching source sha256_full_object -> server-side succeeds even with --require-server-side!
+    cmd_with_sha, stream_ok3, resolve_ok3 = make_s3_handlers(include_full_sha256=True)
+    srv_ss = FakeAdlsTargetServer(source_url_resolver=resolve_ok3)
+    rc_ss = cli_main(
+        [*base_argv, "--require-server-side"],
+        runtime=FakeAdlsPullRuntime(
+            cmd_handler=cmd_with_sha,
+            stream_handler=stream_ok3,
+            http_handler=srv_ss.handle,
+            env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io_ss = capsys.readouterr()
+    assert rc_ss == 0, io_ss.err
+    assert any(op[0] == "PUT_BLOCK_FROM_URL" and op[1] == f"{run_prefix}/{rel_cur}" for op in srv_ss.operations)
+    assert srv_ss.blobs[f"{run_prefix}/{rel_cur}"].metadata == {
+        "ico_sha256": _sha256_hex(cur_bytes),
+        "ico_checksum_verified": "true",
+    }
+    rec_ss = json.loads(srv_ss.blobs[f"{run_prefix}/transfer_receipt.json"].data.decode("utf-8"))
+    ds_ss = next(f for f in rec_ss["files"] if f["path"] == rel_cur)
+    assert ds_ss["verification_method"] == "source_sha256_full_object_and_head_bytes"
+
+    # 5. Manifest sha256 WITH mismatching source sha256_full_object -> hard-fail exit 1, zero PUTs!
+    cmd_bad_sha, stream_ok4, resolve_ok4 = make_s3_handlers(
+        include_full_sha256=True, full_sha256_override=_sha256_b64(b"mismatch")
+    )
+    srv_mm = FakeAdlsTargetServer(source_url_resolver=resolve_ok4)
+    rc_mm = cli_main(
+        base_argv,
+        runtime=FakeAdlsPullRuntime(
+            cmd_handler=cmd_bad_sha,
+            stream_handler=stream_ok4,
+            http_handler=srv_mm.handle,
+            env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io_mm = capsys.readouterr()
+    assert rc_mm == 1
+    assert "sha256" in io_mm.err.lower()
+    assert [op for op in srv_mm.operations if op[0].startswith("PUT")] == []
+
+
+def test_pull_adls_rcw_resume_never_skips_unverified_metadata_and_skips_after_verified_upload(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    aws_objects = _make_aws_source_run(tmp_path)
+    rel_cur = "datasets/cur2/2025-03/part-000.parquet"
+    cur_bytes = aws_objects[rel_cur]
+    run_prefix = "aws/run-synthetic-001"
+    s3_key_prefix = "staging/run-synthetic-001/"
+
+    def handle_cmd(call: FakeCmdCall) -> FakeCmdResult:
+        if call.cmd[:3] == ["aws", "sts", "assume-role"]:
+            return FakeCmdResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "Credentials": {
+                            "AccessKeyId": "SYNTH" + "AKRESUME1",
+                            "SecretAccessKey": "synth-secret-resume-1",
+                            "SessionToken": "synth-token-resume-1",
+                        }
+                    }
+                ),
+            )
+        if call.cmd[:3] == ["aws", "s3api", "head-object"]:
+            return FakeCmdResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "ContentLength": len(cur_bytes),
+                        "ETag": '"multipart-etag-2"',
+                        "ChecksumSHA256": _sha256_b64(cur_bytes),
+                        "ChecksumType": "FULL_OBJECT",
+                    }
+                ),
+            )
+        if call.cmd[:3] == ["aws", "s3", "presign"]:
+            rel = call.cmd[3].split(s3_key_prefix, 1)[1]
+            return FakeCmdResult(
+                returncode=0,
+                stdout=f"https://example-byo-bucket.s3.amazonaws.com/{s3_key_prefix}{rel}?X-Amz-Signature=SynthResSig1\n",
+            )
+        raise AssertionError(f"Unexpected AWS cmd: {call.cmd}")
+
+    def handle_stream(call: FakeCmdCall, _cs: int) -> FakeStreamResult:
+        rel = call.cmd[3].split(s3_key_prefix, 1)[1]
+        return FakeStreamResult([aws_objects[rel]], returncode=0)
+
+    server = FakeAdlsTargetServer(
+        source_url_resolver=lambda u: aws_objects.get(
+            u.split("?", 1)[0].split(f"/{s3_key_prefix}", 1)[1]
+        )
+    )
+    # Pre-seed target blob with matching size and UNVERIFIED ico_sha256 (missing ico_checksum_verified=true).
+    server.blobs[f"{run_prefix}/{rel_cur}"] = StoredBlob(
+        data=b"U" * len(cur_bytes),
+        content_md5=None,
+        metadata={"ico_sha256": _sha256_hex(cur_bytes)},
+    )
+
+    argv = [
+        "pull",
+        "--source",
+        "s3://example-byo-bucket/staging/run-synthetic-001",
+        "--aws-role-arn",
+        SYNTH_AWS_ROLE_ARN,
+        "--aws-external-id",
+        SYNTH_EXTERNAL_ID,
+    ]
+    rc1 = cli_main(
+        argv,
+        runtime=FakeAdlsPullRuntime(
+            cmd_handler=handle_cmd,
+            stream_handler=handle_stream,
+            http_handler=server.handle,
+            env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io1 = capsys.readouterr()
+    assert rc1 == 0, io1.err
+    # Must NOT have skipped the unverified pre-seeded blob!
+    assert server.blobs[f"{run_prefix}/{rel_cur}"].data == cur_bytes
+    assert server.blobs[f"{run_prefix}/{rel_cur}"].metadata.get("ico_checksum_verified") == "true"
+    rec1 = json.loads(server.blobs[f"{run_prefix}/transfer_receipt.json"].data.decode("utf-8"))
+    ds1 = next(f for f in rec1["files"] if f["path"] == rel_cur)
+    assert ds1["skipped_verified"] is False
+
+    # Second run against the now-verified target blob MUST skip cleanly.
+    server.operations.clear()
+    rc2 = cli_main(
+        argv,
+        runtime=FakeAdlsPullRuntime(
+            cmd_handler=handle_cmd,
+            stream_handler=handle_stream,
+            http_handler=server.handle,
+            env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io2 = capsys.readouterr()
+    assert rc2 == 0, io2.err
+    assert not any(
+        op[0].startswith("PUT") and op[1] == f"{run_prefix}/{rel_cur}" for op in server.operations
+    )
+    rec2 = json.loads(server.blobs[f"{run_prefix}/transfer_receipt.json"].data.decode("utf-8"))
+    ds2 = next(f for f in rec2["files"] if f["path"] == rel_cur)
+    assert ds2["skipped_verified"] is True
+    assert ds2["verification_method"] == "head_bytes_and_verified_meta_sha256"
+
+
+@pytest.mark.parametrize(
+    "strip_target_suffix,tamper_md5",
+    [
+        ("part-000.parquet", False),
+        ("part-000.parquet", True),
+        ("transfer_receipt.json", False),
+        ("transfer_receipt.json", True),
+    ],
+)
+def test_pull_adls_rcw_head_missing_or_mismatched_content_md5_fails_exit_1_for_streaming_and_receipt(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    strip_target_suffix: str,
+    tamper_md5: bool,
+) -> None:
+    objects = _make_gcp_source_run(tmp_path)
+    rel_gcp = "datasets/billing_detailed/2025-03/part-000.parquet"
+    gcp_bytes = objects[rel_gcp]
+    gs_prefix = "gs://example-gcp-bucket/ico-runs/run-synthetic-001/"
+    run_prefix = "gcp/run-synthetic-001"
+
+    def handle_cmd(call: FakeCmdCall) -> FakeCmdResult:
+        assert call.cmd[:4] == ["gcloud", "storage", "objects", "describe"]
+        return FakeCmdResult(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "size": str(len(gcp_bytes)),
+                    "md5_hash": _md5_b64(gcp_bytes),
+                    "crc32c_hash": _crc32c_b64(gcp_bytes),
+                }
+            ),
+        )
+
+    def handle_stream(call: FakeCmdCall, _cs: int) -> FakeStreamResult:
+        gs_uri = next(a for a in call.cmd if a.startswith("gs://"))
+        rel = gs_uri[len(gs_prefix) :]
+        return FakeStreamResult([objects[rel]], returncode=0)
+
+    server = FakeAdlsTargetServer()
+
+    def handle_http(call: FakeHttpCall) -> FakeHttpResponse:
+        resp = server.handle(call)
+        base = call.url.split("?", 1)[0]
+        if call.method == "HEAD" and resp.status == 200 and base.endswith(strip_target_suffix):
+            if tamper_md5:
+                resp.headers["Content-MD5"] = _md5_b64(b"corrupted-target-md5")
+            else:
+                resp.headers.pop("Content-MD5", None)
+        return resp
+
+    receipt_out = tmp_path / f"receipt_{strip_target_suffix}_{tamper_md5}.json"
+    rc = cli_main(
+        [
+            "pull",
+            "--source",
+            "gs://example-gcp-bucket/ico-runs/run-synthetic-001",
+            "--receipt-out",
+            str(receipt_out),
+        ],
+        runtime=FakeAdlsPullRuntime(
+            cmd_handler=handle_cmd,
+            stream_handler=handle_stream,
+            http_handler=handle_http,
+            env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    io = capsys.readouterr()
+    assert rc == 1
+    assert "content-md5" in io.err.lower()
+    assert not receipt_out.exists()
+    if strip_target_suffix == "part-000.parquet":
+        assert f"{run_prefix}/transfer_receipt.json" not in server.blobs
+
+
+def test_pull_adls_truthful_verification_method_under_rcw_and_cw(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Azure content_md5 server-side copy under cw: truthful cw method, no "head" claim!
+    az_objects = _make_azure_source_run(tmp_path)
+    rel_az = "datasets/usage_actual/2025-03/part-000.parquet"
+    az_base = "https://customersrc.blob.core.windows.net/billing/run-synthetic-001"
+    az_sas = f"{az_base}?sv=2022-11-02&sp=rl&sig=TruthfulCwSig001"
+    az_prefix = "azure/run-synthetic-001"
+
+    srv_az_cw = FakeAdlsTargetServer(
+        source_url_resolver=lambda u: az_objects.get(u.split("?", 1)[0][len(az_base) + 1 :]),
+        head_mode="cw",
+    )
+    rc_az_cw = cli_main(
+        ["pull"],
+        runtime=FakeAdlsPullRuntime(
+            http_handler=lambda c: (
+                _azure_source_response(c, az_objects, az_base)
+                if c.url.startswith(az_base + "/")
+                else srv_az_cw.handle(c)
+            ),
+            env={"ICO_SOURCE_SAS_URL": az_sas, "ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+        ),
+    )
+    assert rc_az_cw == 0, capsys.readouterr().err
+    rec_az_cw = json.loads(srv_az_cw.blobs[f"{az_prefix}/transfer_receipt.json"].data.decode("utf-8"))
+    assert rec_az_cw["endpoints"]["target_sas_permissions_mode"] == "cw"
+    ds_az_cw = next(f for f in rec_az_cw["files"] if f["path"] == rel_az)
+    assert ds_az_cw["verification_method"] == "source_content_md5_and_cw_put_block_list"
+    assert "head" not in ds_az_cw["verification_method"]
+    assert ds_az_cw["target_content_md5"] == _md5_b64(az_objects[rel_az])
+    man_az_cw = next(f for f in rec_az_cw["files"] if f["path"] == "manifest.json")
+    assert man_az_cw["verification_method"] == "bytes+sha256+cw_put_md5"
+    assert "head" not in man_az_cw["verification_method"]
+
+    # 2. AWS sha256_full_object (no MD5) server-side copy under rcw vs cw: truthful methods & target_content_md5=None!
+    aws_objects = _make_aws_source_run(tmp_path)
+    rel_cur = "datasets/cur2/2025-03/part-000.parquet"
+    cur_bytes = aws_objects[rel_cur]
+    aws_prefix = "aws/run-synthetic-001"
+    s3_key_prefix = "staging/run-synthetic-001/"
+
+    def handle_aws_cmd(call: FakeCmdCall) -> FakeCmdResult:
+        if call.cmd[:3] == ["aws", "sts", "assume-role"]:
+            return FakeCmdResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "Credentials": {
+                            "AccessKeyId": "SYNTH" + "AKTRUTH1",
+                            "SecretAccessKey": "synth-secret-truth-1",
+                            "SessionToken": "synth-token-truth-1",
+                        }
+                    }
+                ),
+            )
+        if call.cmd[:3] == ["aws", "s3api", "head-object"]:
+            return FakeCmdResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "ContentLength": len(cur_bytes),
+                        "ETag": '"multipart-etag-2"',
+                        "ChecksumSHA256": _sha256_b64(cur_bytes),
+                        "ChecksumType": "FULL_OBJECT",
+                    }
+                ),
+            )
+        if call.cmd[:3] == ["aws", "s3", "presign"]:
+            rel = call.cmd[3].split(s3_key_prefix, 1)[1]
+            return FakeCmdResult(
+                returncode=0,
+                stdout=f"https://example-byo-bucket.s3.amazonaws.com/{s3_key_prefix}{rel}?X-Amz-Signature=TruthAwsSig1\n",
+            )
+        raise AssertionError(f"Unexpected AWS cmd: {call.cmd}")
+
+    def handle_aws_stream(call: FakeCmdCall, _cs: int) -> FakeStreamResult:
+        rel = call.cmd[3].split(s3_key_prefix, 1)[1]
+        return FakeStreamResult([aws_objects[rel]], returncode=0)
+
+    for mode, expected_method in (
+        ("rcw", "source_sha256_full_object_and_head_bytes"),
+        ("cw", "source_sha256_full_object_and_cw_put_block_list"),
+    ):
+        srv = FakeAdlsTargetServer(
+            source_url_resolver=lambda u: aws_objects.get(
+                u.split("?", 1)[0].split(f"/{s3_key_prefix}", 1)[1]
+            ),
+            head_mode=mode,
+        )
+        rc = cli_main(
+            [
+                "pull",
+                "--source",
+                "s3://example-byo-bucket/staging/run-synthetic-001",
+                "--aws-role-arn",
+                SYNTH_AWS_ROLE_ARN,
+                "--aws-external-id",
+                SYNTH_EXTERNAL_ID,
+            ],
+            runtime=FakeAdlsPullRuntime(
+                cmd_handler=handle_aws_cmd,
+                stream_handler=handle_aws_stream,
+                http_handler=srv.handle,
+                env={"ICO_TARGET_SAS_URL": TARGET_FULL_SAS_URL},
+            ),
+        )
+        assert rc == 0, capsys.readouterr().err
+        rec = json.loads(srv.blobs[f"{aws_prefix}/transfer_receipt.json"].data.decode("utf-8"))
+        assert rec["endpoints"]["target_sas_permissions_mode"] == mode
+        ds = next(f for f in rec["files"] if f["path"] == rel_cur)
+        assert ds["verification_method"] == expected_method
+        assert ds["target_content_md5"] is None
+        if mode == "cw":
+            assert "head" not in ds["verification_method"]
+
